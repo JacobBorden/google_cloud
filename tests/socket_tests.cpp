@@ -746,6 +746,22 @@ int main(int argc, char **argv) {
         Check(setsockopt(reconnected_fd.value, SOL_SOCKET, SO_RCVTIMEO,
                          &timeout, sizeof(timeout)) == 0);
         Check(recv(reconnected_fd.value, request, sizeof(request), 0) == 0);
+
+        {
+          Fd rejected_fd{accept(listener.value, nullptr, nullptr)};
+          Check(rejected_fd.value >= 0);
+          Check(send(rejected_fd.value, "not TLS", 7, 0) == 7);
+        }
+
+        Fd recovered_fd{accept(listener.value, nullptr, nullptr)};
+        auto recovered = accept_tls(recovered_fd);
+        Check(SSL_read(recovered.get(), request, sizeof(request)) == 4);
+        Check(std::string(request, sizeof(request)) == "back");
+        Check(SSL_write(recovered.get(), "safe", 4) == 4);
+
+        Check(setsockopt(recovered_fd.value, SOL_SOCKET, SO_RCVTIMEO,
+                         &timeout, sizeof(timeout)) == 0);
+        Check(recv(recovered_fd.value, request, sizeof(request), 0) == 0);
       });
       Socket client;
       {
@@ -786,6 +802,13 @@ int main(int argc, char **argv) {
       Check(client.Connect("127.0.0.1", service, true) == 0);
       Check(client.Send("new?") == 4);
       Check(client.Receive(0, 4) == "yes!");
+
+      // A failed replacement handshake retires the previous session too.
+      Check(client.Connect("127.0.0.1", service, true) == -1);
+      Check(!client.isValid());
+      Check(client.Connect("127.0.0.1", service, true) == 0);
+      Check(client.Send("back") == 4);
+      Check(client.Receive(0, 4) == "safe");
 
       // Reconnect the same live TLS client in plaintext mode.
       Check(client.Connect("127.0.0.1", service, false) == 0);
