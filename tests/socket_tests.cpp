@@ -762,6 +762,31 @@ int main(int argc, char **argv) {
         Check(setsockopt(recovered_fd.value, SOL_SOCKET, SO_RCVTIMEO,
                          &timeout, sizeof(timeout)) == 0);
         Check(recv(recovered_fd.value, request, sizeof(request), 0) == 0);
+
+        {
+          Fd stalled_fd{accept(listener.value, nullptr, nullptr)};
+          Check(stalled_fd.value >= 0);
+          const timeval stall_guard{4, 0};
+          Check(setsockopt(stalled_fd.value, SOL_SOCKET, SO_RCVTIMEO,
+                           &stall_guard, sizeof(stall_guard)) == 0);
+          // Consume the ClientHello without replying, then wait for the client to close.
+          char hello[4096];
+          auto received = recv(stalled_fd.value, hello, sizeof(hello), 0);
+          Check(received > 0);
+          do {
+            received = recv(stalled_fd.value, hello, sizeof(hello), 0);
+          } while (received > 0);
+          Check(received == 0);
+        }
+
+        Fd resumed_fd{accept(listener.value, nullptr, nullptr)};
+        auto resumed = accept_tls(resumed_fd);
+        Check(SSL_read(resumed.get(), request, sizeof(request)) == 4);
+        Check(std::string(request, sizeof(request)) == "live");
+        Check(SSL_write(resumed.get(), "here", 4) == 4);
+        Check(setsockopt(resumed_fd.value, SOL_SOCKET, SO_RCVTIMEO,
+                         &timeout, sizeof(timeout)) == 0);
+        Check(recv(resumed_fd.value, request, sizeof(request), 0) == 0);
       });
       Socket client;
       {
@@ -809,6 +834,20 @@ int main(int argc, char **argv) {
       Check(client.Connect("127.0.0.1", service, true) == 0);
       Check(client.Send("back") == 4);
       Check(client.Receive(0, 4) == "safe");
+
+      // Only the handshake deadline can end this stalled replacement.
+      client.SetIoTimeout(0);
+      client.SetTlsHandshakeTimeout(250);
+      const auto replacement_start = std::chrono::steady_clock::now();
+      Check(client.Connect("127.0.0.1", service, true) == -1);
+      Check(std::chrono::steady_clock::now() - replacement_start >=
+            std::chrono::milliseconds(200));
+      Check(!client.isValid());
+      client.SetTlsHandshakeTimeout(0);
+      client.SetIoTimeout(1000);
+      Check(client.Connect("127.0.0.1", service, true) == 0);
+      Check(client.Send("live") == 4);
+      Check(client.Receive(0, 4) == "here");
 
       // Reconnect the same live TLS client in plaintext mode.
       Check(client.Connect("127.0.0.1", service, false) == 0);
