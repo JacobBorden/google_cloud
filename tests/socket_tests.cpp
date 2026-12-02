@@ -810,6 +810,12 @@ int main(int argc, char **argv) {
         Check(!moved.isValid() && client.isValid());
         Check(Fds() == before_assignment - 1);
       }
+      // Self-move must retain both the socket descriptor and its live TLS session.
+      const int before_self_move = Fds();
+      Socket &same = client;
+      Socket &assigned = (client = std::move(same));
+      Check(&assigned == &client);
+      Check(client.isValid() && Fds() == before_self_move);
       Check(client.Send("next") == 4);
       Check(client.Receive(0, 4) == "done");
       auto rejects_flags = [](auto action) {
