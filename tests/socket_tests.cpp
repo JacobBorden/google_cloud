@@ -635,7 +635,9 @@ int main(int argc, char **argv) {
       const std::string cert = std::string(TEST_SOURCE_DIR) + "/tests/server.crt";
       const std::string key = std::string(TEST_SOURCE_DIR) + "/tests/server.key";
       const std::string ca = std::string(TEST_SOURCE_DIR) + "/tests/ca.crt";
-      for (int case_index = 0; case_index < 8; ++case_index) {
+      constexpr int moved_trusted_peer = 8;
+      constexpr int moved_wrong_host = 9;
+      for (int case_index = 0; case_index <= moved_wrong_host; ++case_index) {
         Fd listener{socket(AF_INET, SOCK_STREAM, 0)};
         Check(listener.value >= 0);
         sockaddr_in address{};
@@ -662,7 +664,16 @@ int main(int argc, char **argv) {
         });
         Socket client;
         client.SetIoTimeout(1000);
-        if (case_index == 6 || case_index == 7) {
+        if (case_index >= moved_trusted_peer) {
+          const bool wrong_host = case_index == moved_wrong_host;
+          // Give the destination a conflicting policy, then destroy the
+          // moved-from source before attempting the handshake.
+          client.SetTlsPeerVerification("localhost", wrong_host ? ca : cert);
+          Socket source;
+          source.SetIoTimeout(1000);
+          source.SetTlsPeerVerification(wrong_host ? "wrong.example" : "localhost", ca);
+          client = std::move(source);
+        } else if (case_index == 6 || case_index == 7) {
           client.SetTlsPeerVerification("127.0.0.1", case_index == 6 ?
               std::string(TEST_SOURCE_DIR) + "/tests/ip-server.crt" : ca);
         } else if (case_index >= 4) {
@@ -677,7 +688,8 @@ int main(int argc, char **argv) {
         }
         const int connected = client.Connect("127.0.0.1", std::to_string(ntohs(address.sin_port)), true);
         peer.join();
-        Check((connected == 0) == (case_index == 0 || case_index == 4 || case_index == 6));
+        Check((connected == 0) == (case_index == 0 || case_index == 4 ||
+                                  case_index == 6 || case_index == moved_trusted_peer));
         if (connected != 0) Check(!client.isValid());
       }
       Check(unsetenv("SSL_CERT_FILE") == 0);
