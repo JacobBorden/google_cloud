@@ -709,6 +709,7 @@ int main(int argc, char **argv) {
       Check(getsockname(listener.value, reinterpret_cast<sockaddr *>(&address),
                         &length) == 0);
       const std::string service = std::to_string(ntohs(address.sin_port));
+      const std::string reply("p\0ng", 4);
       std::thread peer([&] {
         std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(
             SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
@@ -732,7 +733,7 @@ int main(int argc, char **argv) {
         char request[4];
         Check(SSL_read(connection.get(), request, sizeof(request)) == 4);
         Check(std::string(request, sizeof(request)) == "ping");
-        Check(SSL_write(connection.get(), "pong", 4) == 4);
+        Check(SSL_write(connection.get(), reply.data(), reply.size()) == 4);
 
         Fd replaced_fd{accept(listener.value, nullptr, nullptr)};
         auto replaced = accept_tls(replaced_fd);
@@ -805,11 +806,13 @@ int main(int argc, char **argv) {
         Socket source;
         source.SetIoTimeout(1000);
         Check(source.Connect("127.0.0.1", service, true) == 0);
+        Check(source.Send("ping") == 4);
+        // Buffer a prefix with an embedded NUL before transferring the session.
+        Check(source.Receive(MSG_PEEK, 2) == reply.substr(0, 2));
         Socket moved(std::move(source));
         Check(!source.isValid() && moved.isValid());
-        Check(moved.Send("ping") == 4);
-        Check(moved.Receive(MSG_PEEK, 4) == "pong");
-        Check(moved.Receive(0, 4) == "pong");
+        Check(moved.Receive(MSG_PEEK, 4) == reply);
+        Check(moved.Receive(0, 4) == reply);
 
         client.SetIoTimeout(1000);
         Check(client.Connect("127.0.0.1", service, true) == 0);
