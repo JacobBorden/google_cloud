@@ -796,7 +796,7 @@ int main(int argc, char **argv) {
         auto resumed = accept_tls(resumed_fd);
         Check(SSL_read(resumed.get(), request, sizeof(request)) == 4);
         Check(std::string(request, sizeof(request)) == "live");
-        Check(SSL_write(resumed.get(), "here", 4) == 4);
+        Check(SSL_write(resumed.get(), "here!", 5) == 5);
         Check(setsockopt(resumed_fd.value, SOL_SOCKET, SO_RCVTIMEO,
                          &timeout, sizeof(timeout)) == 0);
         Check(recv(resumed_fd.value, request, sizeof(request), 0) == 0);
@@ -868,6 +868,8 @@ int main(int argc, char **argv) {
       client.SetIoTimeout(1000);
       Check(client.Connect("127.0.0.1", service, true) == 0);
       Check(client.Send("live") == 4);
+      Check(client.Receive(MSG_PEEK, 5) == "here!");
+      // Leave the final byte buffered when replacing the TLS connection.
       Check(client.Receive(0, 4) == "here");
 
       // Reconnect the same live TLS client in plaintext mode.
