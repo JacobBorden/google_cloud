@@ -755,6 +755,8 @@ int main(int argc, char **argv) {
         Check(SSL_read(reconnected.get(), request, sizeof(request)) == 4);
         Check(std::string(request, sizeof(request)) == "new?");
         Check(SSL_write(reconnected.get(), "yes!", 4) == 4);
+        // Send close_notify and leave TCP open until the client replaces its session.
+        Check(SSL_shutdown(reconnected.get()) == 0);
 
         Check(setsockopt(reconnected_fd.value, SOL_SOCKET, SO_RCVTIMEO,
                          &timeout, sizeof(timeout)) == 0);
@@ -845,9 +847,17 @@ int main(int argc, char **argv) {
       Check(rejects_flags([&] { client.Receive(MSG_WAITALL); }));
 
       // Replace the live TLS session and exchange data over the new handshake.
+      // Disable the I/O timeout so an empty result cannot come from a read timeout.
+      client.SetIoTimeout(0);
       Check(client.Connect("127.0.0.1", service, true) == 0);
       Check(client.Send("new?") == 4);
-      Check(client.Receive(0, 4) == "yes!");
+      Check(client.Receive(0, 3) == "yes");
+      Check(client.Receive(MSG_PEEK, 4) == "!");
+      Check(client.Receive(0, 4) == "!");
+      Check(client.Receive(MSG_PEEK, 4).empty());
+      Check(client.Receive(0, 4).empty());
+      Check(client.isValid());
+      client.SetIoTimeout(1000);
 
       // A failed replacement handshake retires the previous session too.
       Check(client.Connect("127.0.0.1", service, true) == -1);
