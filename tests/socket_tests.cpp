@@ -39,6 +39,7 @@ struct Fd {
 struct ConnectPoll {
   bool simulate_timeout = false;
   int timeout_limit_ms = 0;
+  short events = POLLOUT;
   bool within_timeout_limit = true;
   int poll_result = -1;
   int expired_waits = 0;
@@ -55,7 +56,7 @@ thread_local ConnectPoll *connect_poll = nullptr;
 
 extern "C" int __real_poll(pollfd *, nfds_t, int);
 extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
-  if (connect_poll != nullptr && count == 1 && fds[0].events == POLLOUT) {
+  if (connect_poll != nullptr && count == 1 && fds[0].events == connect_poll->events) {
     auto &wait = *connect_poll;
     if (wait.timeout_limit_ms > 0) {
       wait.within_timeout_limit =
@@ -565,7 +566,8 @@ int main(int argc, char **argv) {
       Check(std::string(recovery_buffer, sizeof(recovery_buffer)) == "ok");
       Check(moved.isValid());
       // A timed-out handshake must also leave the Socket reusable for TLS.
-      moved.SetTlsHandshakeTimeout(1000);
+      constexpr int handshake_ms = 1000;
+      moved.SetTlsHandshakeTimeout(handshake_ms);
       Fd tls_listener{socket(AF_INET, SOCK_STREAM, 0)};
       Check(tls_listener.value >= 0);
       sockaddr_in tls_address{};
@@ -596,10 +598,30 @@ int main(int argc, char **argv) {
         Check(SSL_read(connection.get(), request, sizeof(request)) == 2);
         Check(std::string(request, sizeof(request)) == "ok");
       });
+#ifdef TEST_WRAP_POLL
+      // Reuse the first listener without accepting again. TCP connects, but
+      // only the second address can complete a TLS handshake.
+      addrinfo addresses[2]{LoopbackAddrInfo(address), LoopbackAddrInfo(tls_address)};
+      addresses[0].ai_next = &addresses[1];
+      const int before_fallback = Fds();
+      ConnectPoll wait{.timeout_limit_ms = handshake_ms, .events = POLLIN};
+      loopback_addresses = addresses;
+      connect_poll = &wait;
+      const auto fallback_start = std::chrono::steady_clock::now();
+#endif
       Check(moved.Connect("127.0.0.1", std::to_string(ntohs(tls_address.sin_port)), true) == 0);
       Check(moved.Send("ok") == 2);
       tls_peer.join();
       Check(moved.isValid());
+#ifdef TEST_WRAP_POLL
+      connect_poll = nullptr;
+      Check(std::exchange(loopback_addresses, nullptr) == nullptr);
+      if (!wait.within_timeout_limit || wait.expired_waits != 1 ||
+          std::chrono::steady_clock::now() - fallback_start <
+              std::chrono::milliseconds(handshake_ms - 5))
+        throw std::runtime_error("expected one TLS read deadline before address fallback");
+      Check(Fds() == before_fallback); // The TLS socket replaced the plaintext one.
+#endif
       bool rejected = false;
       try { client.SetTlsHandshakeTimeout(-1); }
       catch (const std::invalid_argument &) { rejected = true; }
