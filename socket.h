@@ -16,6 +16,18 @@
 #include <stdexcept>
 #include <openssl/ssl.h>
 #include <iostream>
+
+namespace google_cloud::detail
+{
+// poll uses whole milliseconds. A positive fraction still needs a wait.
+constexpr int PollTimeoutMs(std::chrono::steady_clock::duration remaining)
+{
+    if (remaining <= std::chrono::steady_clock::duration::zero()) return 0;
+    // The remaining time cannot exceed the original int timeout.
+    return static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count());
+}
+}
+
 class Socket
 {
 public:
@@ -290,11 +302,11 @@ private:
             if (result == 1) break;
             const int error = SSL_get_error(connection, result);
             if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) break;
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - std::chrono::steady_clock::now()).count();
+            const int remaining = google_cloud::detail::PollTimeoutMs(
+                deadline - std::chrono::steady_clock::now());
             if (remaining <= 0) { errno = ETIMEDOUT; break; }
             pollfd ready{fd, static_cast<short>(error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT), 0};
-            const int polled = poll(&ready, 1, static_cast<int>(remaining));
+            const int polled = poll(&ready, 1, remaining);
             if (polled == 0) { errno = ETIMEDOUT; break; }
             if (polled < 0 && errno != EINTR) break;
         }
@@ -316,11 +328,11 @@ private:
                                   std::chrono::milliseconds(timeout_ms);
             do
             {
-                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now()).count();
+                const int remaining = google_cloud::detail::PollTimeoutMs(
+                    deadline - std::chrono::steady_clock::now());
                 if (remaining <= 0) { errno = ETIMEDOUT; result = -1; break; }
                 pollfd ready{fd, POLLOUT, 0};
-                result = poll(&ready, 1, static_cast<int>(remaining));
+                result = poll(&ready, 1, remaining);
             } while (result == -1 && errno == EINTR);
             if (result > 0)
             {

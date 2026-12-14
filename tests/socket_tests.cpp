@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <dirent.h>
+#include <limits>
 #include <memory>
 #include <pthread.h>
 #include <stdexcept>
@@ -227,6 +228,20 @@ void CheckConnectExhaustion() {
     Check(recv(peer.value, &received, 1, 0) == 1 && received == 'x');
   }
   Check(Fds() == count);
+}
+
+void CheckPollTimeoutRounding() {
+  using namespace std::chrono_literals;
+  using google_cloud::detail::PollTimeoutMs;
+  // Test the shared TCP/TLS conversion without relying on scheduler timing.
+  Check(PollTimeoutMs(-1us) == 0);
+  Check(PollTimeoutMs(0ms) == 0);
+  Check(PollTimeoutMs(1us) == 1);
+  Check(PollTimeoutMs(999us) == 1);
+  Check(PollTimeoutMs(1ms) == 1);
+  Check(PollTimeoutMs(1001us) == 2);
+  constexpr int maximum = std::numeric_limits<int>::max();
+  Check(PollTimeoutMs(std::chrono::milliseconds(maximum)) == maximum);
 }
 
 void CheckConnectTimeout() {
@@ -498,6 +513,7 @@ int main(int argc, char **argv) {
       CheckInterruptedConnect(false);
       CheckInterruptedConnect(true);
     } else if (group == "connect_timeout") {
+      CheckPollTimeoutRounding();
       CheckConnectTimeout();
       Fd bound_socket{socket(AF_INET, SOCK_STREAM, 0)};
       Check(bound_socket.value >= 0);
