@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <limits>
 #include <stdexcept>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <iostream>
 
@@ -249,44 +250,73 @@ public:
         return bytes_sent;
     }
 
-    std::string Receive(int flags = 0, size_t max_length = 4096)
+    enum class ReceiveStatus { Data, Timeout, Eof, Retry, Error, NoOp };
+
+    struct ReceiveResult
     {
-        if (max_length == 0)
-        {
-            return "";
-        }
+        ReceiveStatus status;
+        std::string data;
+    };
+
+    // A zero-length request does no I/O. Only Data contains bytes.
+    [[nodiscard]] ReceiveResult ReceiveWithStatus(int flags = 0, size_t max_length = 4096)
+    {
+        if (max_length == 0) return {ReceiveStatus::NoOp, {}};
+        if (ssl != nullptr && flags != 0 && flags != MSG_PEEK)
+            throw std::invalid_argument("TLS Receive supports only MSG_PEEK");
+
         std::string buffer(max_length, '\0');
         ssize_t bytes_received;
         if (ssl != nullptr)
         {
             const int length = static_cast<int>(std::min(
                 buffer.size(), static_cast<size_t>(std::numeric_limits<int>::max())));
-            if (flags == MSG_PEEK)
+            // SSL_get_error must see only this operation's error queue.
+            ERR_clear_error();
+            errno = 0;
+            const int result = flags == MSG_PEEK ? SSL_peek(ssl, buffer.data(), length)
+                                                 : SSL_read(ssl, buffer.data(), length);
+            if (result <= 0)
             {
-                bytes_received = SSL_peek(ssl, buffer.data(), length);
+                const int saved_errno = errno;
+                const int error = SSL_get_error(ssl, result);
+                errno = saved_errno;
+                if (error == SSL_ERROR_ZERO_RETURN) return {ReceiveStatus::Eof, {}};
+                if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE)
+                    return {RetryStatus(saved_errno, flags), {}};
+                return {ReceiveStatus::Error, {}};
             }
-            else
-            {
-                if (flags != 0)
-                {
-                    throw std::invalid_argument("TLS Receive supports only MSG_PEEK");
-                }
-                bytes_received = SSL_read(ssl, buffer.data(), length);
-            }
+            bytes_received = result;
         }
         else
         {
             bytes_received = recv(sockfd, buffer.data(), buffer.size(), flags);
+            if (bytes_received == 0) return {ReceiveStatus::Eof, {}};
+            if (bytes_received < 0)
+            {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                    return {RetryStatus(errno, flags), {}};
+                return {ReceiveStatus::Error, {}};
+            }
         }
-        if (bytes_received > 0)
-        {
-            buffer.resize(bytes_received);
-            return buffer;
-        }
-        return "";
+        buffer.resize(bytes_received);
+        return {ReceiveStatus::Data, std::move(buffer)};
+    }
+
+    std::string Receive(int flags = 0, size_t max_length = 4096)
+    {
+        return ReceiveWithStatus(flags, max_length).data;
     }
 static SSL_CTX *ssl_ctx;
 private:
+    ReceiveStatus RetryStatus(int error, int flags) const
+    {
+        if (io_timeout_ms > 0 && !(flags & MSG_DONTWAIT) &&
+            (error == EAGAIN || error == EWOULDBLOCK))
+            return ReceiveStatus::Timeout;
+        return ReceiveStatus::Retry;
+    }
+
     static int ConnectTls(SSL *connection, int fd, int timeout_ms)
     {
         if (timeout_ms == 0) return SSL_connect(connection);

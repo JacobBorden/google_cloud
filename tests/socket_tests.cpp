@@ -19,6 +19,11 @@ void Check(bool ok) {
   if (!ok)
     throw std::runtime_error("check failed");
 }
+using Status = Socket::ReceiveStatus;
+void CheckReceive(Socket::ReceiveResult result, Status status, const std::string &data = {}) {
+  if (result.status != status || result.data != data)
+    throw std::runtime_error("unexpected receive status or payload");
+}
 int Fds() {
   auto d = opendir("/proc/self/fd");
   if (!d)
@@ -439,7 +444,11 @@ int main(int argc, char **argv) {
         Check(send(peer.value, "pong", 4, 0) == 4);
         Check(shutdown(peer.value, SHUT_WR) == 0);
         Check(client.Receive(0, 0).empty());
+        CheckReceive(client.ReceiveWithStatus(0, 0), Status::NoOp);
+        CheckReceive(client.ReceiveWithStatus(MSG_PEEK, 2), Status::Data, "po");
         Check(client.Receive(MSG_WAITALL) == "pong");
+        CheckReceive(client.ReceiveWithStatus(), Status::Eof);
+        Check(client.Receive().empty());
       }
       Check(Fds() == count);
       {
@@ -495,8 +504,15 @@ int main(int argc, char **argv) {
         Socket assigned;
         assigned = std::move(moved);
         Check(!moved.isValid());
+        CheckReceive(moved.ReceiveWithStatus(), Status::Error);
         assigned.SetIoTimeout(75);
+        CheckReceive(assigned.ReceiveWithStatus(MSG_DONTWAIT), Status::Retry);
+        CheckReceive(assigned.ReceiveWithStatus(), Status::Timeout);
         const auto after_connect = receive_timeout(assigned);
+        Check(send(peer.value, "ok", 2, 0) == 2);
+        Check(shutdown(peer.value, SHUT_WR) == 0);
+        CheckReceive(assigned.ReceiveWithStatus(MSG_WAITALL, 2), Status::Data, "ok");
+        CheckReceive(assigned.ReceiveWithStatus(), Status::Eof);
         Check(after_connect >= std::chrono::milliseconds(35));
         Check(after_connect < std::chrono::seconds(2));
         bool rejected_negative = false;
@@ -766,6 +782,13 @@ int main(int argc, char **argv) {
           return session;
         };
 
+        {
+          // Break the transport without sending a TLS close_notify.
+          Fd truncated_fd{accept(listener.value, nullptr, nullptr)};
+          auto truncated = accept_tls(truncated_fd);
+          Check(shutdown(truncated_fd.value, SHUT_WR) == 0);
+        }
+
         Fd accepted{accept(listener.value, nullptr, nullptr)};
         auto connection = accept_tls(accepted);
         char request[4];
@@ -841,18 +864,30 @@ int main(int argc, char **argv) {
                          &timeout, sizeof(timeout)) == 0);
         Check(recv(resumed_fd.value, request, sizeof(request), 0) == 0);
       });
+      {
+        Socket truncated;
+        truncated.SetIoTimeout(1000);
+        Check(truncated.Connect("127.0.0.1", service, true) == 0);
+        CheckReceive(truncated.ReceiveWithStatus(), Status::Error);
+      }
       Socket client;
       {
         Socket source;
         source.SetIoTimeout(1000);
         Check(source.Connect("127.0.0.1", service, true) == 0);
+        // The server waits for ping, so a quiet connection cannot race the reply.
+        source.SetIoTimeout(100);
+        CheckReceive(source.ReceiveWithStatus(0, 2), Status::Timeout);
+        CheckReceive(source.ReceiveWithStatus(MSG_PEEK, 2), Status::Timeout);
+        source.SetIoTimeout(1000);
         Check(source.Send("ping") == 4);
         // Buffer a prefix with an embedded NUL before transferring the session.
-        Check(source.Receive(MSG_PEEK, 2) == reply.substr(0, 2));
+        CheckReceive(source.ReceiveWithStatus(0, 0), Status::NoOp);
+        CheckReceive(source.ReceiveWithStatus(MSG_PEEK, 2), Status::Data, reply.substr(0, 2));
         Socket moved(std::move(source));
         Check(!source.isValid() && moved.isValid());
         Check(moved.Receive(MSG_PEEK, 4) == reply);
-        Check(moved.Receive(0, 4) == reply);
+        CheckReceive(moved.ReceiveWithStatus(0, 4), Status::Data, reply);
 
         client.SetIoTimeout(1000);
         Check(client.Connect("127.0.0.1", service, true) == 0);
@@ -892,6 +927,8 @@ int main(int argc, char **argv) {
       Check(client.Receive(0, 3) == "yes");
       Check(client.Receive(MSG_PEEK, 4) == "!");
       Check(client.Receive(0, 4) == "!");
+      CheckReceive(client.ReceiveWithStatus(MSG_PEEK, 4), Status::Eof);
+      CheckReceive(client.ReceiveWithStatus(0, 4), Status::Eof);
       Check(client.Receive(MSG_PEEK, 4).empty());
       Check(client.Receive(0, 4).empty());
       Check(client.isValid());

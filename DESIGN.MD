@@ -14,7 +14,10 @@ The project currently consists of a simple HTTP client implemented in C++:
    - Establishing connections with an explicit caller-selected TLS mode, rather than inferring TLS from a port string.
    - Callers may opt into TLS peer verification with an expected DNS hostname or IP address and either a PEM CA file or OpenSSL's default CA paths. The per-connection trust store and DNS or IP certificate identity are checked during the handshake; SNI is sent for DNS names. The legacy default remains unverified for API compatibility.
    - Reading and writing data to/from the socket; callers can set the maximum receive length, and a zero length returns an empty result without reading. Connected TLS sockets route application data through OpenSSL. TLS receives support ordinary reads and `MSG_PEEK`; other TLS send/receive flags are rejected because OpenSSL does not provide equivalent semantics.
-   - Applying a millisecond I/O timeout to the underlying socket before or after `Connect`; this governs plaintext `Send` and `Receive`. Optional connection and TLS handshake timeouts use nonblocking I/O and poll; each retry uses the original steady-clock deadline for that phase and address. Positive remaining time rounds up to the next whole millisecond for `poll`, so a wait may extend less than one millisecond past the deadline plus scheduling delay. An expired budget starts no further wait. They do not bound DNS lookup. `Receive` currently returns an empty string for both timeout and EOF.
+   - Applying a millisecond I/O timeout to the underlying socket before or after `Connect`; this governs plaintext `Send` and `Receive`. Optional connection and TLS handshake timeouts use nonblocking I/O and poll; each retry uses the original steady-clock deadline for that phase and address. Positive remaining time rounds up to the next whole millisecond for `poll`, so a wait may extend less than one millisecond past the deadline plus scheduling delay. An expired budget starts no further wait. They do not bound DNS lookup.
+   - `ReceiveWithStatus(flags, max_length)` returns a `ReceiveResult` with a status and an owning string. Only `Data` includes bytes, which may contain NULs or form a short read. A zero length returns `NoOp` without reading. `Receive` keeps its string interface and returns an empty string for all outcomes other than `Data`. Both methods use the same flag rules.
+   - `Timeout` indicates that a blocking socket with a configured I/O timeout reported `EAGAIN` or `EWOULDBLOCK` during a retryable read or peek. The timeout applies per socket operation, not to an entire TLS exchange. `Retry` covers a plaintext nonblocking would-block result, an interrupted plaintext read, or a TLS request for more I/O without a timeout.
+   - `Eof` indicates a zero-byte TCP read or an orderly TLS shutdown (`close_notify` with the default OpenSSL settings). Other failures, including an abrupt TLS disconnect, return `Error`. TLS reads clear the thread's OpenSSL error queue before I/O to classify the current call. No status changes descriptor ownership.
 
 2. **`httprequest`:**
    - Storing the request method, arbitrary headers, and body.
@@ -31,7 +34,7 @@ The project currently consists of a simple HTTP client implemented in C++:
 
 3. **Configuration and Error Handling:**
    - Introduce custom exceptions or a robust error-code returning mechanism instead of relying solely on `-1` and printing to `std::cerr`.
-   - Add bounded DNS resolution; make timeout errors distinguishable from EOF in `Receive`.
+   - Add bounded DNS resolution.
 
 4. **Resource Management:**
    - `Socket` instances own their file descriptors and `SSL*` connections; `main` owns final cleanup of the shared `Socket::ssl_ctx` after all sockets are out of scope.
