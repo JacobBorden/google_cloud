@@ -2,10 +2,11 @@ cmake_minimum_required(VERSION 3.14)
 project(google_cloud LANGUAGES CXX)
 include(CTest)
 find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
 add_library(socket INTERFACE)
 target_compile_features(socket INTERFACE cxx_std_20)
 target_include_directories(socket INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(socket INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(socket INTERFACE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 add_executable(main.exe main.cpp)
 target_link_libraries(main.exe PRIVATE socket)
 if(BUILD_TESTING)
@@ -20,6 +21,7 @@ if(BUILD_TESTING)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(socket_tests PRIVATE TEST_WRAP_POLL)
     target_link_options(socket_tests PRIVATE
+      "-Wl,--wrap=SSL_CTX_new"
       "-Wl,--wrap=poll"
       "-Wl,--wrap=getaddrinfo"
       "-Wl,--wrap=freeaddrinfo"

@@ -2,7 +2,7 @@
 
 ## Current Architecture
 The project currently consists of a simple HTTP client implemented in C++:
-- **`Socket` Class (`socket.h`):** Wraps standard POSIX sockets and integrates OpenSSL to handle both plain TCP and TLS connections. It handles `connect`, `send`, and `receive` operations. Callers can set a socket send/receive timeout and opt-in TCP connection and TLS handshake timeouts; DNS lookup remains unbounded. SSL initialization is tied directly to the class instantiation.
+- **`Socket` Class (`socket.h`):** Wraps standard POSIX sockets and integrates OpenSSL to handle both plain TCP and TLS connections. It handles `connect`, `send`, and `receive` operations. Callers can set a socket send/receive timeout and opt-in TCP connection and TLS handshake timeouts; DNS lookup remains unbounded. Socket construction and TLS connection setup obtain the shared client context under one mutex. Independent sockets can start concurrently. The lock is released before network I/O. A failed allocation can be retried by another constructor or TLS connection attempt. If the context is still unavailable, TLS connection setup returns `-1` with no open descriptor.
 - **`httprequest` Struct (`httprequest.h`):** Stores a method, body, and caller-supplied request headers. It provides a `ToString` method to serialize an HTTP/1.1 request. The existing two-argument constructor still creates a POST request with content type and length.
 - **`main.cpp`:** Contains a demonstration of creating sockets, connecting to Google (which redirects), extracting an absolute `Location` response header, and following the redirect to the HTTPS endpoint. It releases the shared `Socket::ssl_ctx` after the socket objects have been destroyed.
 - **`http_response.h`:** Provides the currently narrow, offline-tested `Location` header extractor. It searches only a complete CRLF-delimited header section, recognizes the field name case-insensitively, and permits spaces or tabs after the colon; it is not a complete HTTP response parser.
@@ -37,7 +37,7 @@ The project currently consists of a simple HTTP client implemented in C++:
    - Add bounded DNS resolution.
 
 4. **Resource Management:**
-   - `Socket` instances own their file descriptors and `SSL*` connections; `main` owns final cleanup of the shared `Socket::ssl_ctx` after all sockets are out of scope.
+   - `Socket` instances own their file descriptors and `SSL*` connections; `main` owns final cleanup of the shared `Socket::ssl_ctx` after all sockets are out of scope and worker threads have stopped. Freeing or resetting the public context concurrently, or sharing a single Socket across threads without external synchronization, is unsupported.
 
 ## Tested lifecycle recovery (2026-09-07)
 

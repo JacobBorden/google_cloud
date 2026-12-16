@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cerrno>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -34,14 +35,8 @@ class Socket
 public:
     Socket()
     {
+        ClientContext();
         sockfd = socket(AF_INET, SOCK_STREAM, 0);
-        if (ssl_ctx == nullptr)
-        {
-            SSL_library_init();
-            OpenSSL_add_all_algorithms();
-            SSL_load_error_strings();
-            ssl_ctx = SSL_CTX_new(TLS_client_method());
-        }
     }
     Socket(const Socket &) = delete;
     Socket(Socket &&other) noexcept : sockfd(other.sockfd), ssl(other.ssl), io_timeout_ms(other.io_timeout_ms), connect_timeout_ms(other.connect_timeout_ms), tls_handshake_timeout_ms(other.tls_handshake_timeout_ms), tls_host(std::move(other.tls_host)), tls_ca_file(std::move(other.tls_ca_file))
@@ -118,6 +113,8 @@ public:
     {
         if (ssl != nullptr) { SSL_free(ssl); ssl = nullptr; }
         if (sockfd != -1) { close(sockfd); sockfd = -1; }
+        SSL_CTX *context = use_tls ? ClientContext() : nullptr;
+        if (use_tls && context == nullptr) return -1;
         struct addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
@@ -153,7 +150,7 @@ public:
             {
                 if (use_tls)
                 {
-                    ssl = SSL_new(ssl_ctx);
+                    ssl = SSL_new(context);
                     if (ssl != nullptr && !tls_host.empty())
                     {
                         X509_STORE *store = X509_STORE_new();
@@ -307,8 +304,24 @@ public:
     {
         return ReceiveWithStatus(flags, max_length).data;
     }
-static SSL_CTX *ssl_ctx;
+    // The caller may free and reset this only after all Socket users have stopped.
+    static SSL_CTX *ssl_ctx;
 private:
+    static SSL_CTX *ClientContext()
+    {
+        // A failed allocation or a caller reset must allow another attempt.
+        static std::mutex mutex;
+        const std::lock_guard lock(mutex);
+        if (ssl_ctx == nullptr)
+        {
+            SSL_library_init();
+            OpenSSL_add_all_algorithms();
+            SSL_load_error_strings();
+            ssl_ctx = SSL_CTX_new(TLS_client_method());
+        }
+        return ssl_ctx;
+    }
+
     ReceiveStatus RetryStatus(int error, int flags) const
     {
         if (io_timeout_ms > 0 && !(flags & MSG_DONTWAIT) &&

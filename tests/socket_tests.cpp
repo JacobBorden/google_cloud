@@ -2,6 +2,9 @@
 #include "http_response.h"
 #include "socket.h"
 #include <arpa/inet.h>
+#include <array>
+#include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cerrno>
 #include <csignal>
@@ -42,6 +45,23 @@ struct Fd {
   }
 };
 #ifdef TEST_WRAP_POLL
+// Count client allocations independently of the shared pointer being tested.
+std::atomic<int> context_attempts{0};
+bool observe_client_context = false;
+bool fail_client_context = false;
+extern "C" SSL_CTX *__real_SSL_CTX_new(const SSL_METHOD *);
+extern "C" SSL_CTX *__wrap_SSL_CTX_new(const SSL_METHOD *method) {
+  if (observe_client_context && method == TLS_client_method()) {
+    const int attempt = ++context_attempts;
+    if (fail_client_context)
+      return nullptr;
+    // Keep the first initialization in progress while other constructors start.
+    if (attempt == 1)
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return __real_SSL_CTX_new(method);
+}
+
 struct ConnectPoll {
   bool simulate_timeout = false;
   int timeout_limit_ms = 0;
@@ -133,6 +153,53 @@ std::string ListenOnLoopback(const Fd &listener, int backlog) {
   BindLoopback(listener);
   Check(listen(listener.value, backlog) == 0);
   return std::to_string(ntohs(LoopbackAddress(listener).sin_port));
+}
+
+void CheckSharedContext() {
+  const int count = Fds();
+  Check(Socket::ssl_ctx == nullptr);
+  observe_client_context = true;
+  constexpr int workers = 8;
+  std::barrier start(workers);
+  std::array<bool, workers> valid{};
+  {
+    std::array<std::jthread, workers> threads;
+    for (int i = 0; i < workers; ++i) {
+      threads[i] = std::jthread([&, i] {
+        start.arrive_and_wait();
+        Socket client;
+        valid[i] = client.isValid();
+      });
+    }
+  }
+  for (bool ok : valid)
+    Check(ok);
+  if (context_attempts != 1 || Socket::ssl_ctx == nullptr)
+    throw std::runtime_error("expected one shared client context, attempts: " +
+                             std::to_string(context_attempts.load()));
+  Check(Fds() == count);
+
+  // Only the caller frees the context, after all sockets are gone.
+  SSL_CTX_free(Socket::ssl_ctx);
+  Socket::ssl_ctx = nullptr;
+  {
+    fail_client_context = true;
+    Socket first;
+    Check(first.isValid() && Socket::ssl_ctx == nullptr && context_attempts == 2);
+    Fd listener{socket(AF_INET, SOCK_STREAM, 0)};
+    const auto service = ListenOnLoopback(listener, 1);
+    first.SetTlsHandshakeTimeout(250);
+    Check(first.Connect("127.0.0.1", service, true) == -1);
+    Check(!first.isValid() && Socket::ssl_ctx == nullptr && context_attempts == 3);
+    pollfd pending{listener.value, POLLIN, 0};
+    Check(poll(&pending, 1, 0) == 0);
+
+    fail_client_context = false;
+    Socket retry;
+    Check(retry.isValid() && Socket::ssl_ctx != nullptr && context_attempts == 4);
+  }
+  observe_client_context = false;
+  Check(Fds() == count);
 }
 
 // Inject only the address list. Both TCP attempts still use real sockets and poll.
@@ -402,6 +469,9 @@ int main(int argc, char **argv) {
       Check(!http::ExtractLocationHeader(
           "HTTP/1.1 302 Found\r\nLocation: https://example.test/partial"));
     } else if (group == "lifecycle") {
+#ifdef TEST_WRAP_POLL
+      CheckSharedContext();
+#endif
       int count = Fds();
       {
         Socket a;
