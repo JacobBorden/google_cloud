@@ -33,7 +33,7 @@
    - It would be better to abstract the SSL layer or create a specialized `SSLSocket` class.
 
 4. **Missing features:**
-   - `SetConnectTimeout` bounds each TCP address attempt, including interrupted readiness waits; `SetTlsHandshakeTimeout` bounds the subsequent TLS handshake when enabled. Both preserve the final fraction of a millisecond when waiting for readiness. DNS lookup remains unbounded. `SetIoTimeout` covers socket send/receive. Callers can use `ReceiveWithStatus` to distinguish socket timeout from EOF on TCP and TLS. The original `Receive` retains its empty-string behavior.
+   - `SetConnectTimeout` bounds each TCP address attempt, including interrupted readiness waits; `SetTlsHandshakeTimeout` bounds the subsequent TLS handshake when enabled. Both preserve the final fraction of a millisecond when waiting for readiness. An interrupted TLS wait retries the poll, and late readiness no longer triggers another handshake call. DNS lookup remains unbounded. `SetIoTimeout` covers socket send/receive. Callers can use `ReceiveWithStatus` to distinguish socket timeout from EOF on TCP and TLS. The original `Receive` retains its empty-string behavior.
    - The `httprequest` struct is minimal and doesn't handle headers robustly.
    - TLS peer certificate and DNS/IP identity verification are opt-in through `SetTlsPeerVerification`, using either an explicit CA file or OpenSSL's default CA paths. Offline trusted-host, wrong-host, IP SAN match/mismatch, missing-CA, untrusted-chain and default-path tests cover these choices. Production TLS acceptance remains open.
 

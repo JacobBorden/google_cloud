@@ -77,8 +77,17 @@ struct ConnectPoll {
   int first_timeout = 0;
   int retry_timeout = 0;
   bool retried_same_fd = false;
+  bool late_readiness = false;
+  int handshake_calls = 0;
 };
 thread_local ConnectPoll *connect_poll = nullptr;
+
+extern "C" int __real_SSL_connect(SSL *);
+extern "C" int __wrap_SSL_connect(SSL *connection) {
+  if (connect_poll != nullptr)
+    ++connect_poll->handshake_calls;
+  return __real_SSL_connect(connection);
+}
 
 extern "C" int __real_poll(pollfd *, nfds_t, int);
 extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
@@ -95,6 +104,12 @@ extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
     if (++wait.calls == 1) {
       wait.fd = fds[0].fd;
       wait.first_timeout = timeout;
+      if (wait.late_readiness) {
+        // Model a thread resuming after its deadline with readiness reported.
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeout + 5));
+        fds[0].revents = POLLIN;
+        return 1;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(25));
       errno = EINTR;
       return -1;
@@ -360,6 +375,35 @@ void CheckConnectTimeout() {
   Check(Fds() == count);
 }
 
+void CheckTlsHandshakeWait(bool late_readiness) {
+  const int count = Fds();
+  {
+    Fd listener{socket(AF_INET, SOCK_STREAM, 0)};
+    const auto port = ListenOnLoopback(listener, 1);
+    // Leave the TCP connection queued. No peer will answer the ClientHello.
+    Socket client;
+    client.SetTlsHandshakeTimeout(late_readiness ? 500 : 2000);
+    ConnectPoll wait{.simulate_timeout = true, .events = POLLIN,
+                     .late_readiness = late_readiness};
+    connect_poll = &wait;
+    const int result = client.Connect("127.0.0.1", port, true);
+    connect_poll = nullptr;
+    Check(result == -1 && !client.isValid());
+    Check(Fds() == count + 1);
+    Check(wait.first_timeout > 0);
+    if (late_readiness) {
+      Check(wait.calls == 1);
+    } else {
+      Check(wait.calls == 2 && wait.retried_same_fd);
+      Check(wait.retry_timeout > 0 && wait.retry_timeout <= wait.first_timeout - 20);
+    }
+    if (wait.handshake_calls != 1)
+      throw std::runtime_error(late_readiness ? "TLS retried after deadline" :
+                                                "TLS retried on interrupted poll");
+  }
+  Check(Fds() == count);
+}
+
 void CheckInterruptedConnect(bool simulate_timeout) {
   const int count = Fds();
   {
@@ -598,6 +642,8 @@ int main(int argc, char **argv) {
     } else if (group == "connect_interrupt") {
       CheckInterruptedConnect(false);
       CheckInterruptedConnect(true);
+      CheckTlsHandshakeWait(false);
+      CheckTlsHandshakeWait(true);
     } else if (group == "connect_timeout") {
       CheckPollTimeoutRounding();
       CheckConnectTimeout();

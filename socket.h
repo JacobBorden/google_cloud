@@ -330,6 +330,28 @@ private:
         return ReceiveStatus::Retry;
     }
 
+    static bool WaitForTlsReady(int fd, short events, std::chrono::steady_clock::time_point deadline)
+    {
+        using Clock = std::chrono::steady_clock;
+        pollfd ready{fd, events, 0};
+        while (true)
+        {
+            const int remaining = google_cloud::detail::PollTimeoutMs(deadline - Clock::now());
+            if (remaining == 0) break;
+            const int polled = poll(&ready, 1, remaining);
+            if (polled < 0)
+            {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            // A readiness event may be delivered after the caller's budget expires.
+            if (polled == 0 || Clock::now() >= deadline) break;
+            return true;
+        }
+        errno = ETIMEDOUT;
+        return false;
+    }
+
     static int ConnectTls(SSL *connection, int fd, int timeout_ms)
     {
         if (timeout_ms == 0) return SSL_connect(connection);
@@ -345,13 +367,8 @@ private:
             if (result == 1) break;
             const int error = SSL_get_error(connection, result);
             if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) break;
-            const int remaining = google_cloud::detail::PollTimeoutMs(
-                deadline - std::chrono::steady_clock::now());
-            if (remaining <= 0) { errno = ETIMEDOUT; break; }
-            pollfd ready{fd, static_cast<short>(error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT), 0};
-            const int polled = poll(&ready, 1, remaining);
-            if (polled == 0) { errno = ETIMEDOUT; break; }
-            if (polled < 0 && errno != EINTR) break;
+            const short events = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+            if (!WaitForTlsReady(fd, events, deadline)) break;
         }
         const int saved_errno = errno;
         if (fcntl(fd, F_SETFL, original_flags) == -1) return -1;
