@@ -330,7 +330,7 @@ private:
         return ReceiveStatus::Retry;
     }
 
-    static bool WaitForTlsReady(int fd, short events, std::chrono::steady_clock::time_point deadline)
+    static bool WaitForReady(int fd, short events, std::chrono::steady_clock::time_point deadline)
     {
         using Clock = std::chrono::steady_clock;
         pollfd ready{fd, events, 0};
@@ -368,7 +368,7 @@ private:
             const int error = SSL_get_error(connection, result);
             if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) break;
             const short events = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
-            if (!WaitForTlsReady(fd, events, deadline)) break;
+            if (!WaitForReady(fd, events, deadline)) break;
         }
         const int saved_errno = errno;
         if (fcntl(fd, F_SETFL, original_flags) == -1) return -1;
@@ -386,15 +386,7 @@ private:
         {
             const auto deadline = std::chrono::steady_clock::now() +
                                   std::chrono::milliseconds(timeout_ms);
-            do
-            {
-                const int remaining = google_cloud::detail::PollTimeoutMs(
-                    deadline - std::chrono::steady_clock::now());
-                if (remaining <= 0) { errno = ETIMEDOUT; result = -1; break; }
-                pollfd ready{fd, POLLOUT, 0};
-                result = poll(&ready, 1, remaining);
-            } while (result == -1 && errno == EINTR);
-            if (result > 0)
+            if (WaitForReady(fd, POLLOUT, deadline))
             {
                 int socket_error = 0;
                 socklen_t error_length = sizeof(socket_error);
@@ -403,7 +395,7 @@ private:
                 else if (socket_error != 0) { errno = socket_error; result = -1; }
                 else result = 0;
             }
-            else if (result == 0) { errno = ETIMEDOUT; result = -1; }
+            else result = -1;
         }
         const int saved_errno = errno;
         if (fcntl(fd, F_SETFL, original_flags) == -1) return -1;

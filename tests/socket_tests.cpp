@@ -97,6 +97,9 @@ extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
       wait.within_timeout_limit =
           wait.within_timeout_limit && timeout > 0 && timeout <= wait.timeout_limit_ms;
       wait.poll_result = __real_poll(fds, count, timeout);
+      // Delay delivery of a real event to model a descheduled caller.
+      if (wait.late_readiness && wait.poll_result > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeout + 5));
       if (wait.poll_result == 0)
         ++wait.expired_waits;
       return wait.poll_result;
@@ -329,6 +332,37 @@ void CheckPollTimeoutRounding() {
   Check(PollTimeoutMs(1001us) == 2);
   constexpr int maximum = std::numeric_limits<int>::max();
   Check(PollTimeoutMs(std::chrono::milliseconds(maximum)) == maximum);
+}
+
+void CheckLateTcpReadiness() {
+  const int count = Fds();
+  {
+    Fd listener{socket(AF_INET, SOCK_STREAM, 0)};
+    Check(listener.value >= 0);
+    const auto port = ListenOnLoopback(listener, 1);
+    Socket client;
+    constexpr int timeout_ms = 150;
+    client.SetConnectTimeout(timeout_ms);
+    ConnectPoll wait{.timeout_limit_ms = timeout_ms, .late_readiness = true};
+    connect_poll = &wait;
+    const int result = client.Connect("127.0.0.1", port, false);
+    connect_poll = nullptr;
+    Check(wait.within_timeout_limit && wait.poll_result > 0);
+    if (result != -1 || client.isValid() || wait.socket_error_reads != 0)
+      throw std::runtime_error("TCP accepted readiness after its deadline");
+    Check(Fds() == count + 1);
+
+    // TCP completed in the kernel. The peer must see the abandoned attempt close.
+    Fd abandoned{accept(listener.value, nullptr, nullptr)};
+    char byte = 0;
+    Check(abandoned.value >= 0 && recv(abandoned.value, &byte, 1, 0) == 0);
+    client.SetConnectTimeout(2000);
+    Check(client.Connect("127.0.0.1", port, false) == 0 && client.isValid());
+    Fd peer{accept(listener.value, nullptr, nullptr)};
+    Check(peer.value >= 0 && client.Send("x") == 1);
+    Check(recv(peer.value, &byte, 1, 0) == 1 && byte == 'x');
+  }
+  Check(Fds() == count);
 }
 
 void CheckConnectTimeout() {
@@ -647,6 +681,7 @@ int main(int argc, char **argv) {
     } else if (group == "connect_timeout") {
       CheckPollTimeoutRounding();
       CheckConnectTimeout();
+      CheckLateTcpReadiness();
       Fd bound_socket{socket(AF_INET, SOCK_STREAM, 0)};
       Check(bound_socket.value >= 0);
       // Reserve the port without listening, so no other listener can take it.
