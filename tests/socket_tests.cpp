@@ -62,6 +62,8 @@ extern "C" SSL_CTX *__wrap_SSL_CTX_new(const SSL_METHOD *method) {
   return __real_SSL_CTX_new(method);
 }
 
+enum class LateReturn { None, InProgress, Connected, Poll, SocketError };
+
 struct ConnectPoll {
   bool simulate_timeout = false;
   int timeout_limit_ms = 0;
@@ -77,7 +79,7 @@ struct ConnectPoll {
   int first_timeout = 0;
   int retry_timeout = 0;
   bool retried_same_fd = false;
-  bool late_readiness = false;
+  LateReturn delay = LateReturn::None;
   int handshake_calls = 0;
 };
 thread_local ConnectPoll *connect_poll = nullptr;
@@ -90,6 +92,31 @@ extern "C" int __wrap_SSL_connect(SSL *connection) {
 }
 
 extern "C" int __real_poll(pollfd *, nfds_t, int);
+extern "C" int __real_getsockopt(int, int, int, void *, socklen_t *);
+extern "C" int __real_connect(int, const sockaddr *, socklen_t);
+extern "C" int __wrap_connect(int fd, const sockaddr *address, socklen_t length) {
+  const int result = __real_connect(fd, address, length);
+  if (!connect_poll || (connect_poll->delay != LateReturn::InProgress &&
+                        connect_poll->delay != LateReturn::Connected))
+    return result;
+
+  const int saved_errno = errno;
+  if (connect_poll->delay == LateReturn::InProgress)
+    Check(result == -1 && saved_errno == EINPROGRESS);
+  // Linux normally returns EINPROGRESS. Model synchronous success only after
+  // the real loopback connection has completed.
+  if (connect_poll->delay == LateReturn::Connected && result != 0) {
+    pollfd ready{fd, POLLOUT, 0};
+    int error = -1;
+    socklen_t size = sizeof(error);
+    Check(saved_errno == EINPROGRESS && __real_poll(&ready, 1, 2000) == 1);
+    Check(__real_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(connect_poll->timeout_limit_ms + 5));
+  errno = saved_errno;
+  return connect_poll->delay == LateReturn::Connected ? 0 : result;
+}
+
 extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
   if (connect_poll != nullptr && count == 1 && fds[0].events == connect_poll->events) {
     auto &wait = *connect_poll;
@@ -98,7 +125,7 @@ extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
           wait.within_timeout_limit && timeout > 0 && timeout <= wait.timeout_limit_ms;
       wait.poll_result = __real_poll(fds, count, timeout);
       // Delay delivery of a real event to model a descheduled caller.
-      if (wait.late_readiness && wait.poll_result > 0)
+      if (wait.delay == LateReturn::Poll && wait.poll_result > 0)
         std::this_thread::sleep_for(std::chrono::milliseconds(timeout + 5));
       if (wait.poll_result == 0)
         ++wait.expired_waits;
@@ -107,7 +134,7 @@ extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
     if (++wait.calls == 1) {
       wait.fd = fds[0].fd;
       wait.first_timeout = timeout;
-      if (wait.late_readiness) {
+      if (wait.delay == LateReturn::Poll) {
         // Model a thread resuming after its deadline with readiness reported.
         std::this_thread::sleep_for(std::chrono::milliseconds(timeout + 5));
         fds[0].revents = POLLIN;
@@ -127,7 +154,6 @@ extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout) {
   return __real_poll(fds, count, timeout);
 }
 
-extern "C" int __real_getsockopt(int, int, int, void *, socklen_t *);
 extern "C" int __wrap_getsockopt(int fd, int level, int option, void *value,
                                  socklen_t *length) {
   const int result = __real_getsockopt(fd, level, option, value, length);
@@ -137,6 +163,8 @@ extern "C" int __wrap_getsockopt(int fd, int level, int option, void *value,
     const int socket_error = *static_cast<int *>(value);
     if (++wait.socket_error_reads == 1)
       wait.first_socket_error = socket_error;
+    if (wait.delay == LateReturn::SocketError && socket_error == 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(wait.timeout_limit_ms + 5));
     if (socket_error == ECONNREFUSED)
       ++wait.refused_attempts;
   }
@@ -334,7 +362,7 @@ void CheckPollTimeoutRounding() {
   Check(PollTimeoutMs(std::chrono::milliseconds(maximum)) == maximum);
 }
 
-void CheckLateTcpReadiness() {
+void CheckLateTcpCompletion(LateReturn delay) {
   const int count = Fds();
   {
     Fd listener{socket(AF_INET, SOCK_STREAM, 0)};
@@ -343,13 +371,15 @@ void CheckLateTcpReadiness() {
     Socket client;
     constexpr int timeout_ms = 150;
     client.SetConnectTimeout(timeout_ms);
-    ConnectPoll wait{.timeout_limit_ms = timeout_ms, .late_readiness = true};
+    ConnectPoll wait{.timeout_limit_ms = timeout_ms, .delay = delay};
     connect_poll = &wait;
     const int result = client.Connect("127.0.0.1", port, false);
     connect_poll = nullptr;
-    Check(wait.within_timeout_limit && wait.poll_result > 0);
-    if (result != -1 || client.isValid() || wait.socket_error_reads != 0)
-      throw std::runtime_error("TCP accepted readiness after its deadline");
+    if (result != -1 || client.isValid())
+      throw std::runtime_error("TCP accepted a connection after its deadline");
+    const bool expect_poll = delay == LateReturn::Poll || delay == LateReturn::SocketError;
+    Check(wait.within_timeout_limit && (expect_poll ? wait.poll_result > 0 : wait.poll_result == -1));
+    Check(wait.socket_error_reads == (delay == LateReturn::SocketError ? 1 : 0));
     Check(Fds() == count + 1);
 
     // TCP completed in the kernel. The peer must see the abandoned attempt close.
@@ -418,7 +448,7 @@ void CheckTlsHandshakeWait(bool late_readiness) {
     Socket client;
     client.SetTlsHandshakeTimeout(late_readiness ? 500 : 2000);
     ConnectPoll wait{.simulate_timeout = true, .events = POLLIN,
-                     .late_readiness = late_readiness};
+                     .delay = late_readiness ? LateReturn::Poll : LateReturn::None};
     connect_poll = &wait;
     const int result = client.Connect("127.0.0.1", port, true);
     connect_poll = nullptr;
@@ -681,7 +711,10 @@ int main(int argc, char **argv) {
     } else if (group == "connect_timeout") {
       CheckPollTimeoutRounding();
       CheckConnectTimeout();
-      CheckLateTcpReadiness();
+      CheckLateTcpCompletion(LateReturn::Poll);
+      CheckLateTcpCompletion(LateReturn::InProgress);
+      CheckLateTcpCompletion(LateReturn::Connected);
+      CheckLateTcpCompletion(LateReturn::SocketError);
       Fd bound_socket{socket(AF_INET, SOCK_STREAM, 0)};
       Check(bound_socket.value >= 0);
       // Reserve the port without listening, so no other listener can take it.

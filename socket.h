@@ -381,11 +381,11 @@ private:
         const int original_flags = fcntl(fd, F_GETFL);
         if (original_flags == -1 || fcntl(fd, F_SETFL, original_flags | O_NONBLOCK) == -1)
             return -1;
+        using Clock = std::chrono::steady_clock;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
         int result = connect(fd, address, length);
         if (result == -1 && errno == EINPROGRESS)
         {
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::milliseconds(timeout_ms);
             if (WaitForReady(fd, POLLOUT, deadline))
             {
                 int socket_error = 0;
@@ -399,6 +399,12 @@ private:
         }
         const int saved_errno = errno;
         if (fcntl(fd, F_SETFL, original_flags) == -1) return -1;
+        // Both immediate success and SO_ERROR completion must fit the same budget.
+        if (result == 0 && Clock::now() >= deadline)
+        {
+            errno = ETIMEDOUT;
+            return -1;
+        }
         errno = saved_errno;
         return result;
     }
