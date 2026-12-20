@@ -62,7 +62,7 @@ extern "C" SSL_CTX *__wrap_SSL_CTX_new(const SSL_METHOD *method) {
   return __real_SSL_CTX_new(method);
 }
 
-enum class LateReturn { None, InProgress, Connected, Poll, SocketError };
+enum class LateReturn { None, InProgress, Connected, Poll, SocketError, TlsHandshake };
 
 struct ConnectPoll {
   bool simulate_timeout = false;
@@ -88,7 +88,15 @@ extern "C" int __real_SSL_connect(SSL *);
 extern "C" int __wrap_SSL_connect(SSL *connection) {
   if (connect_poll != nullptr)
     ++connect_poll->handshake_calls;
-  return __real_SSL_connect(connection);
+  const int result = __real_SSL_connect(connection);
+  if (result == 1 && connect_poll && connect_poll->delay == LateReturn::TlsHandshake) {
+    // Delay only the successful return, after the real handshake completed.
+    const int saved_errno = errno;
+    connect_poll->fd = SSL_get_fd(connection);
+    std::this_thread::sleep_for(std::chrono::milliseconds(connect_poll->timeout_limit_ms + 5));
+    errno = saved_errno;
+  }
+  return result;
 }
 
 extern "C" int __real_poll(pollfd *, nfds_t, int);
@@ -805,6 +813,30 @@ int main(int argc, char **argv) {
       Check(SSL_CTX_use_PrivateKey_file(context.get(), key.c_str(), SSL_FILETYPE_PEM) == 1);
       std::unique_ptr<SSL, decltype(&SSL_free)> connection(SSL_new(context.get()), SSL_free);
       Check(connection != nullptr);
+#ifdef TEST_WRAP_POLL
+      const int before_fallback = Fds();
+      // Replace the live plaintext socket with a TLS attempt that finishes late.
+      bool accepted_tls = false;
+      std::thread late_peer([&] {
+        Fd accepted{accept(tls_listener.value, nullptr, nullptr)};
+        std::unique_ptr<SSL, decltype(&SSL_free)> session(SSL_new(context.get()), SSL_free);
+        accepted_tls = accepted.value >= 0 && session &&
+                       SSL_set_fd(session.get(), accepted.value) == 1 &&
+                       SSL_accept(session.get()) == 1;
+      });
+      ConnectPoll late{.timeout_limit_ms = handshake_ms, .events = POLLIN,
+                       .delay = LateReturn::TlsHandshake};
+      connect_poll = &late;
+      const int late_result =
+          moved.Connect("127.0.0.1", std::to_string(ntohs(tls_address.sin_port)), true);
+      connect_poll = nullptr;
+      late_peer.join();
+      Check(accepted_tls && late.fd >= 0);
+      if (late_result != -1 || moved.isValid())
+        throw std::runtime_error("TLS accepted a successful handshake after its deadline");
+      Check(fcntl(late.fd, F_GETFD) == -1 && errno == EBADF);
+      Check(Fds() == before_fallback - 1);
+#endif
       std::thread tls_peer([&] {
         Fd accepted{accept(tls_listener.value, nullptr, nullptr)};
         Check(accepted.value >= 0);
@@ -819,7 +851,6 @@ int main(int argc, char **argv) {
       // only the second address can complete a TLS handshake.
       addrinfo addresses[2]{LoopbackAddrInfo(address), LoopbackAddrInfo(tls_address)};
       addresses[0].ai_next = &addresses[1];
-      const int before_fallback = Fds();
       ConnectPoll wait{.timeout_limit_ms = handshake_ms, .events = POLLIN};
       loopback_addresses = addresses;
       connect_poll = &wait;
@@ -836,7 +867,7 @@ int main(int argc, char **argv) {
           std::chrono::steady_clock::now() - fallback_start <
               std::chrono::milliseconds(handshake_ms - 5))
         throw std::runtime_error("expected one TLS read deadline before address fallback");
-      Check(Fds() == before_fallback); // The TLS socket replaced the plaintext one.
+      Check(Fds() == before_fallback); // The same Socket recovered with a live TLS session.
 #endif
       bool rejected = false;
       try { client.SetTlsHandshakeTimeout(-1); }

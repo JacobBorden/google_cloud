@@ -372,6 +372,12 @@ private:
         }
         const int saved_errno = errno;
         if (fcntl(fd, F_SETFL, original_flags) == -1) return -1;
+        // SSL_connect itself can finish after the last timely readiness event.
+        if (result == 1 && std::chrono::steady_clock::now() >= deadline)
+        {
+            errno = ETIMEDOUT;
+            return -1;
+        }
         errno = saved_errno;
         return result;
     }
