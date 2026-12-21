@@ -37,6 +37,10 @@
    - The `httprequest` struct is minimal and doesn't handle headers robustly.
    - TLS peer certificate and DNS/IP identity verification are opt-in through `SetTlsPeerVerification`, using either an explicit CA file or OpenSSL's default CA paths. Offline trusted-host, wrong-host, IP SAN match/mismatch, missing-CA, untrusted-chain and default-path tests cover these choices. Production TLS acceptance remains open.
 
+## TCP failure cleanup
+
+The Linux loopback test forces a diagnostic exception after a refused connection. It checks that the resolver list and failed descriptor are released, then reconnects the same Socket and transfers a byte.
+
 ## Shared TLS context
 
 Concurrent Socket construction now serializes client context initialization. The Linux lifecycle test checks one allocation across eight constructors, descriptor cleanup and retry after an allocation failure. The caller still owns final cleanup after all workers stop.

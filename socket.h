@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cerrno>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <openssl/err.h>
@@ -119,18 +120,14 @@ public:
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
         struct addrinfo *res = nullptr;
-        int connected = getaddrinfo(address.c_str(), service.c_str(), &hints, &res);
+        const int connected = getaddrinfo(address.c_str(), service.c_str(), &hints, &res);
+        const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(res, freeaddrinfo);
         if (connected != 0)
         {
             std::cerr << "Getaddrinfo error: " << gai_strerror(connected) << std::endl;
-            if (res != nullptr)
-            {
-                freeaddrinfo(res);
-            }
             return connected; // getaddrinfo failed
         }
-        struct addrinfo *p;
-        for (p = res; p != nullptr; p = p->ai_next)
+        for (auto *p = addresses.get(); p != nullptr; p = p->ai_next)
         {
             sockfd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
             if (sockfd == -1) continue;
@@ -181,22 +178,18 @@ public:
                         continue;
                     }
                 }
-                break; // Successfully connected
+                return 0;
             }
-            if (success == -1)
-            {
-                std::cerr << "Connect error: " << strerror(errno) << std::endl;
-            }
+            // Release the failed attempt before a diagnostic can throw.
+            const int connect_error = errno;
             close(sockfd);
             sockfd = -1;
+            if (success == -1)
+            {
+                std::cerr << "Connect error: " << strerror(connect_error) << std::endl;
+            }
         }
-        freeaddrinfo(res);
-        if (p == nullptr)
-        {
-            return -1; // Connection failed
-        }
-
-        return 0; // Success
+        return -1;
     }
     // Applies to send and receive. Name resolution and connect remain blocking.
     void SetIoTimeout(int timeout_ms)

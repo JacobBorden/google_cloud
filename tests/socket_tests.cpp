@@ -317,6 +317,55 @@ void CheckConnectFallback(const Fd &first_endpoint, int timeout_ms, int first_er
   Check(Fds() == count);
 }
 
+void CheckConnectDiagnosticFailure() {
+  const int count = Fds();
+  {
+    Fd endpoint{socket(AF_INET, SOCK_STREAM, 0)};
+    Check(endpoint.value >= 0);
+    BindLoopback(endpoint);
+    auto address = LoopbackAddress(endpoint);
+    auto entry = LoopbackAddrInfo(address);
+
+    Socket client;
+    client.SetConnectTimeout(2000);
+    ConnectPoll wait{.timeout_limit_ms = 2000};
+    bool threw = false;
+    {
+      // A streambuf without a put area rejects the diagnostic on a real refusal.
+      struct RejectOutput : std::streambuf {
+        std::streambuf *previous = std::cerr.rdbuf(this);
+        std::ios_base::iostate mask = std::cerr.exceptions();
+        ~RejectOutput() override {
+          std::cerr.rdbuf(previous);
+          std::cerr.exceptions(mask);
+        }
+      } reject;
+      std::cerr.exceptions(std::ios::badbit);
+      loopback_addresses = &entry;
+      connect_poll = &wait;
+      try {
+        client.Connect("127.0.0.1", "0", false);
+      } catch (const std::ios_base::failure &) {
+        threw = true;
+      }
+    }
+    connect_poll = nullptr;
+    const bool released = std::exchange(loopback_addresses, nullptr) == nullptr;
+    Check(threw && wait.refused_attempts == 1);
+    if (!released || client.isValid() || Fds() != count + 1)
+      throw std::runtime_error("TCP refusal retained resources after diagnostic exception");
+
+    Check(listen(endpoint.value, 1) == 0);
+    const auto port = std::to_string(ntohs(address.sin_port));
+    Check(client.Connect("127.0.0.1", port, false) == 0 && client.isValid());
+    Fd peer{accept(endpoint.value, nullptr, nullptr)};
+    Check(peer.value >= 0 && client.Send("x") == 1);
+    char received = '\0';
+    Check(recv(peer.value, &received, 1, 0) == 1 && received == 'x');
+  }
+  Check(Fds() == count);
+}
+
 void CheckConnectExhaustion() {
   const int count = Fds();
   {
@@ -729,6 +778,7 @@ int main(int argc, char **argv) {
       BindLoopback(bound_socket);
       CheckConnectFallback(bound_socket, 2000, ECONNREFUSED);
       CheckConnectExhaustion();
+      CheckConnectDiagnosticFailure();
 #endif
     } else if (group == "tls_timeout") {
       struct sigaction action{};
