@@ -99,6 +99,30 @@ extern "C" int __wrap_SSL_connect(SSL *connection) {
   return result;
 }
 
+// Fail a selected timeout update while applying all other options to the real socket.
+struct TimeoutFault {
+  int fail_on;
+  bool fail_rollback = false;
+  int calls = 0;
+  int fd = -1;
+};
+thread_local TimeoutFault *timeout_fault = nullptr;
+
+extern "C" int __real_setsockopt(int, int, int, const void *, socklen_t);
+extern "C" int __wrap_setsockopt(int fd, int level, int option, const void *value,
+                                 socklen_t length) {
+  if (timeout_fault && level == SOL_SOCKET &&
+      (option == SO_RCVTIMEO || option == SO_SNDTIMEO)) {
+    auto &fault = *timeout_fault;
+    fault.fd = fd;
+    if (++fault.calls == fault.fail_on || (fault.fail_rollback && fault.calls == 3)) {
+      errno = EINVAL;
+      return -1;
+    }
+  }
+  return __real_setsockopt(fd, level, option, value, length);
+}
+
 extern "C" int __real_poll(pollfd *, nfds_t, int);
 extern "C" int __real_getsockopt(int, int, int, void *, socklen_t *);
 extern "C" int __real_connect(int, const sockaddr *, socklen_t);
@@ -207,6 +231,45 @@ std::string ListenOnLoopback(const Fd &listener, int backlog) {
   BindLoopback(listener);
   Check(listen(listener.value, backlog) == 0);
   return std::to_string(ntohs(LoopbackAddress(listener).sin_port));
+}
+
+void CheckTimeoutUpdateFailure(int fail_on, bool fail_rollback = false) {
+  Fd listener{socket(AF_INET, SOCK_STREAM, 0)};
+  const auto port = ListenOnLoopback(listener, 1);
+  Socket client;
+  client.SetIoTimeout(100);
+  Check(client.Connect("127.0.0.1", port, false) == 0);
+  Fd peer{accept(listener.value, nullptr, nullptr)};
+  Check(peer.value >= 0);
+
+  // A rejected attempt to disable timeouts must not leave reads blocking indefinitely.
+  TimeoutFault fault{fail_on, fail_rollback};
+  timeout_fault = &fault;
+  bool rejected = false;
+  bool rollback_error = false;
+  try {
+    client.SetIoTimeout(0);
+  } catch (const std::runtime_error &error) {
+    rejected = true;
+    rollback_error = std::string(error.what()).find("restore send timeout") != std::string::npos;
+  }
+  timeout_fault = nullptr;
+  Check(rejected && client.isValid() && fault.calls >= fail_on);
+  Check(rollback_error == fail_rollback);
+  auto has_timeout = [&](int option) {
+    timeval value{};
+    socklen_t length = sizeof(value);
+    Check(getsockopt(fault.fd, SOL_SOCKET, option, &value, &length) == 0);
+    return value.tv_sec != 0 || value.tv_usec != 0;
+  };
+  if (!has_timeout(SO_RCVTIMEO))
+    throw std::runtime_error("failed timeout update disabled the receive deadline");
+  Check(has_timeout(SO_SNDTIMEO) == !fail_rollback);
+  CheckReceive(client.ReceiveWithStatus(), Status::Timeout);
+  client.SetIoTimeout(0);
+  Check(!has_timeout(SO_RCVTIMEO) && !has_timeout(SO_SNDTIMEO));
+  Check(send(peer.value, "x", 1, 0) == 1);
+  CheckReceive(client.ReceiveWithStatus(), Status::Data, "x");
 }
 
 void CheckSharedContext() {
@@ -653,6 +716,12 @@ int main(int argc, char **argv) {
       Check(Fds() == count);
     } else if (group == "loopback") {
       int count = Fds();
+#ifdef TEST_WRAP_POLL
+      CheckTimeoutUpdateFailure(2);
+      CheckTimeoutUpdateFailure(1);
+      CheckTimeoutUpdateFailure(2, true);
+      Check(Fds() == count);
+#endif
       {
         Fd listener{socket(AF_INET, SOCK_STREAM, 0)};
         Check(listener.value >= 0);

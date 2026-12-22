@@ -37,6 +37,10 @@
    - The `httprequest` struct is minimal and doesn't handle headers robustly.
    - TLS peer certificate and DNS/IP identity verification are opt-in through `SetTlsPeerVerification`, using either an explicit CA file or OpenSSL's default CA paths. Offline trusted-host, wrong-host, IP SAN match/mismatch, missing-CA, untrusted-chain and default-path tests cover these choices. Production TLS acceptance remains open.
 
+## I/O timeout recovery
+
+The Linux loopback test rejects each step of a timeout update and checks the kernel options, receive status and reuse of the connection. It also covers a failed send timeout rollback followed by a successful retry.
+
 ## TCP failure cleanup
 
 The Linux loopback test forces a diagnostic exception after a refused connection. It checks that the resolver list and failed descriptor are released, then reconnects the same Socket and transfers a byte.

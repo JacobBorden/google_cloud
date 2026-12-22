@@ -27,7 +27,8 @@ if(BUILD_TESTING)
       "-Wl,--wrap=poll"
       "-Wl,--wrap=getaddrinfo"
       "-Wl,--wrap=freeaddrinfo"
-      "-Wl,--wrap=getsockopt")
+      "-Wl,--wrap=getsockopt"
+      "-Wl,--wrap=setsockopt")
     foreach(group connect_interrupt connect_timeout)
       add_test(NAME socket_${group} COMMAND socket_tests ${group})
       set_tests_properties(socket_${group} PROPERTIES TIMEOUT 15)

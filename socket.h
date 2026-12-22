@@ -134,7 +134,8 @@ public:
 
             if (io_timeout_ms > 0)
             {
-                if (!ApplyIoTimeout(sockfd, io_timeout_ms))
+                if (!SetTimeoutOption(sockfd, SO_RCVTIMEO, io_timeout_ms) ||
+                    !SetTimeoutOption(sockfd, SO_SNDTIMEO, io_timeout_ms))
                 {
                     close(sockfd);
                     sockfd = -1;
@@ -200,8 +201,13 @@ public:
         }
         if (sockfd != -1)
         {
-            if (!ApplyIoTimeout(sockfd, timeout_ms))
+            // Commit the receive option last so RetryStatus always matches the socket.
+            if (!SetTimeoutOption(sockfd, SO_SNDTIMEO, timeout_ms))
+                throw std::runtime_error("Failed to set socket I/O timeout");
+            if (!SetTimeoutOption(sockfd, SO_RCVTIMEO, timeout_ms))
             {
+                if (!SetTimeoutOption(sockfd, SO_SNDTIMEO, io_timeout_ms))
+                    throw std::runtime_error("Failed to set receive timeout and restore send timeout");
                 throw std::runtime_error("Failed to set socket I/O timeout");
             }
         }
@@ -407,11 +413,10 @@ private:
         errno = saved_errno;
         return result;
     }
-    static bool ApplyIoTimeout(int fd, int timeout_ms)
+    static bool SetTimeoutOption(int fd, int option, int timeout_ms)
     {
         const struct timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-        return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
-               setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+        return setsockopt(fd, SOL_SOCKET, option, &tv, sizeof(tv)) == 0;
     }
     int sockfd = -1;
     
