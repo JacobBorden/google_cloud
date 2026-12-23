@@ -559,6 +559,49 @@ void CheckConnectTimeout() {
   Check(Fds() == count);
 }
 
+// A timeout must not turn off peer verification for the next address.
+void CheckVerifiedFallback(Socket &client, const Fd &listener, SSL_CTX *context,
+                           const std::string &ca, int handshake_ms) {
+  Fd silent{socket(AF_INET, SOCK_STREAM, 0)};
+  ListenOnLoopback(silent, 1);
+  sockaddr_in endpoints[]{LoopbackAddress(silent), LoopbackAddress(listener)};
+  addrinfo addresses[]{LoopbackAddrInfo(endpoints[0]), LoopbackAddrInfo(endpoints[1])};
+  addresses[0].ai_next = &addresses[1];
+
+  // Observe the actual verification result before Connect frees the failed session.
+  static thread_local long verification;
+  verification = X509_V_OK;
+  const auto previous = SSL_CTX_get_info_callback(Socket::ssl_ctx);
+  SSL_CTX_set_info_callback(Socket::ssl_ctx, [](const SSL *session, int where, int) {
+    if (where == SSL_CB_CONNECT_EXIT)
+      verification = SSL_get_verify_result(session);
+  });
+  bool peer_rejected = false;
+  std::jthread peer([&] {
+    pollfd pending{listener.value, POLLIN, 0};
+    if (poll(&pending, 1, 3 * handshake_ms) != 1) return;
+    Fd accepted{accept(listener.value, nullptr, nullptr)};
+    std::unique_ptr<SSL, decltype(&SSL_free)> session(SSL_new(context), SSL_free);
+    peer_rejected = accepted.value >= 0 && session &&
+                    SSL_set_fd(session.get(), accepted.value) == 1 &&
+                    SSL_accept(session.get()) <= 0;
+  });
+
+  client.SetTlsPeerVerification("wrong.example", ca);
+  ConnectPoll wait{.timeout_limit_ms = handshake_ms, .events = POLLIN};
+  loopback_addresses = addresses;
+  connect_poll = &wait;
+  const int result = client.Connect("127.0.0.1", "0", true);
+  connect_poll = nullptr;
+  SSL_CTX_set_info_callback(Socket::ssl_ctx, previous);
+  const bool released = std::exchange(loopback_addresses, nullptr) == nullptr;
+  peer.join();
+  if (!wait.within_timeout_limit || wait.expired_waits != 1 || !peer_rejected ||
+      verification != X509_V_ERR_HOSTNAME_MISMATCH)
+    throw std::runtime_error("expected TLS timeout followed by hostname mismatch");
+  Check(result == -1 && !client.isValid() && released);
+}
+
 void CheckTlsHandshakeWait(bool late_readiness) {
   const int count = Fds();
   {
@@ -955,6 +998,12 @@ int main(int argc, char **argv) {
         throw std::runtime_error("TLS accepted a successful handshake after its deadline");
       Check(fcntl(late.fd, F_GETFD) == -1 && errno == EBADF);
       Check(Fds() == before_fallback - 1);
+
+      const std::string ca = std::string(TEST_SOURCE_DIR) + "/tests/ca.crt";
+      CheckVerifiedFallback(moved, tls_listener, context.get(), ca, handshake_ms);
+      Check(Fds() == before_fallback - 1);
+      // Retry on the same Socket with the identity in the peer certificate.
+      moved.SetTlsPeerVerification("localhost", ca);
 #endif
       std::thread tls_peer([&] {
         Fd accepted{accept(tls_listener.value, nullptr, nullptr)};
