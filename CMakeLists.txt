@@ -22,6 +22,8 @@ if(BUILD_TESTING)
     target_compile_definitions(socket_tests PRIVATE TEST_WRAP_POLL)
     target_link_options(socket_tests PRIVATE
       "-Wl,--wrap=SSL_CTX_new"
+      "-Wl,--wrap=SSL_new"
+      "-Wl,--wrap=SSL_set_fd"
       "-Wl,--wrap=SSL_connect"
       "-Wl,--wrap=connect"
       "-Wl,--wrap=poll"

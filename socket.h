@@ -148,36 +148,14 @@ public:
             {
                 if (use_tls)
                 {
-                    ssl = SSL_new(context);
-                    if (ssl != nullptr && !tls_host.empty())
+                    auto session = StartTls(context);
+                    if (!session)
                     {
-                        X509_STORE *store = X509_STORE_new();
-                        in_addr ipv4{};
-                        in6_addr ipv6{};
-                        const bool ip_host = inet_pton(AF_INET, tls_host.c_str(), &ipv4) == 1 ||
-                                             inet_pton(AF_INET6, tls_host.c_str(), &ipv6) == 1;
-                        const bool configured = store != nullptr &&
-                            (tls_ca_file.empty() ? X509_STORE_set_default_paths(store) :
-                             X509_STORE_load_file(store, tls_ca_file.c_str())) == 1 &&
-                            SSL_set1_verify_cert_store(ssl, store) == 1 &&
-                            (ip_host ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), tls_host.c_str()) == 1 :
-                             (SSL_set1_host(ssl, tls_host.c_str()) == 1 &&
-                              SSL_set_tlsext_host_name(ssl, tls_host.c_str()) == 1));
-                        X509_STORE_free(store);
-                        if (!configured)
-                        {
-                            SSL_free(ssl); ssl = nullptr;
-                        }
-                        else SSL_set_verify(ssl, SSL_VERIFY_PEER, nullptr);
-                    }
-                    if (ssl == nullptr || SSL_set_fd(ssl, sockfd) != 1 ||
-                        ConnectTls(ssl, sockfd, tls_handshake_timeout_ms) != 1)
-                    {
-                        if (ssl != nullptr) { SSL_free(ssl); ssl = nullptr; }
                         close(sockfd);
                         sockfd = -1;
                         continue;
                     }
+                    ssl = session.release();
                 }
                 return 0;
             }
@@ -349,6 +327,42 @@ private:
         }
         errno = ETIMEDOUT;
         return false;
+    }
+
+    using TlsSession = std::unique_ptr<SSL, decltype(&SSL_free)>;
+
+    // Keep the attempt local until setup and the handshake have both succeeded.
+    TlsSession StartTls(SSL_CTX *context) const
+    {
+        TlsSession session(SSL_new(context), SSL_free);
+        if (!session) return session;
+        if (!tls_host.empty())
+        {
+            std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)> store(
+                X509_STORE_new(), X509_STORE_free);
+            if (!store) return {nullptr, SSL_free};
+            const int loaded = tls_ca_file.empty() ? X509_STORE_set_default_paths(store.get()) :
+                                                     X509_STORE_load_file(store.get(), tls_ca_file.c_str());
+            if (loaded != 1 || SSL_set1_verify_cert_store(session.get(), store.get()) != 1)
+                return {nullptr, SSL_free};
+
+            in_addr ipv4{};
+            in6_addr ipv6{};
+            const char *host = tls_host.c_str();
+            if (inet_pton(AF_INET, host, &ipv4) == 1 || inet_pton(AF_INET6, host, &ipv6) == 1)
+            {
+                if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(session.get()), host) != 1)
+                    return {nullptr, SSL_free};
+            }
+            else if (SSL_set1_host(session.get(), host) != 1 ||
+                     SSL_set_tlsext_host_name(session.get(), host) != 1)
+                return {nullptr, SSL_free};
+            SSL_set_verify(session.get(), SSL_VERIFY_PEER, nullptr);
+        }
+        if (SSL_set_fd(session.get(), sockfd) != 1 ||
+            ConnectTls(session.get(), sockfd, tls_handshake_timeout_ms) != 1)
+            return {nullptr, SSL_free};
+        return session;
     }
 
     static int ConnectTls(SSL *connection, int fd, int timeout_ms)

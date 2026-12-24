@@ -45,6 +45,10 @@ The Linux loopback test rejects each step of a timeout update and checks the ker
 
 The Linux loopback test forces a diagnostic exception after a refused connection. It checks that the resolver list and failed descriptor are released, then reconnects the same Socket and transfers a byte.
 
+## TLS setup recovery
+
+Linux loopback tests force session allocation and descriptor attachment failures before the handshake. They check peer EOF without handshake bytes, descriptor cleanup and reuse of the same Socket with both matching and mismatched hostnames.
+
 ## Shared TLS context
 
 Concurrent Socket construction now serializes client context initialization. The Linux lifecycle test checks one allocation across eight constructors, descriptor cleanup and retry after an allocation failure. The caller still owns final cleanup after all workers stop.

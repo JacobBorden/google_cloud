@@ -84,6 +84,27 @@ struct ConnectPoll {
 };
 thread_local ConnectPoll *connect_poll = nullptr;
 
+enum class TlsFault { None, Allocate, Attach };
+thread_local TlsFault tls_fault = TlsFault::None;
+
+extern "C" SSL *__real_SSL_new(SSL_CTX *);
+extern "C" SSL *__wrap_SSL_new(SSL_CTX *context) {
+  if (tls_fault == TlsFault::Allocate) {
+    tls_fault = TlsFault::None;
+    return nullptr;
+  }
+  return __real_SSL_new(context);
+}
+
+extern "C" int __real_SSL_set_fd(SSL *, int);
+extern "C" int __wrap_SSL_set_fd(SSL *session, int fd) {
+  if (tls_fault == TlsFault::Attach) {
+    tls_fault = TlsFault::None;
+    return 0;
+  }
+  return __real_SSL_set_fd(session, fd);
+}
+
 extern "C" int __real_SSL_connect(SSL *);
 extern "C" int __wrap_SSL_connect(SSL *connection) {
   if (connect_poll != nullptr)
@@ -231,6 +252,26 @@ std::string ListenOnLoopback(const Fd &listener, int backlog) {
   BindLoopback(listener);
   Check(listen(listener.value, backlog) == 0);
   return std::to_string(ntohs(LoopbackAddress(listener).sin_port));
+}
+
+void CheckTlsSetupFailure(Socket &client, const Fd &listener, TlsFault fault) {
+  const int expected_fds = Fds() - (client.isValid() ? 1 : 0);
+  const auto service = std::to_string(ntohs(LoopbackAddress(listener).sin_port));
+  ConnectPoll wait;
+  tls_fault = fault;
+  connect_poll = &wait;
+  const int result = client.Connect("127.0.0.1", service, true);
+  connect_poll = nullptr;
+  Check(std::exchange(tls_fault, TlsFault::None) == TlsFault::None);
+  Check(result == -1 && !client.isValid() && wait.handshake_calls == 0);
+  Check(Fds() == expected_fds);
+
+  // TCP succeeded, but the peer must see EOF without a ClientHello.
+  Fd peer{accept(listener.value, nullptr, nullptr)};
+  pollfd ready{peer.value, POLLIN, 0};
+  Check(peer.value >= 0 && poll(&ready, 1, 1000) == 1);
+  char byte;
+  Check(recv(peer.value, &byte, 1, MSG_DONTWAIT) == 0);
 }
 
 void CheckTimeoutUpdateFailure(int fail_on, bool fail_rollback = false) {
@@ -1084,21 +1125,6 @@ int main(int argc, char **argv) {
         Check(listen(listener.value, 1) == 0);
         socklen_t length = sizeof(address);
         Check(getsockname(listener.value, reinterpret_cast<sockaddr *>(&address), &length) == 0);
-        std::thread peer([&] {
-          Fd accepted{accept(listener.value, nullptr, nullptr)};
-          SSL_CTX *context = SSL_CTX_new(TLS_server_method());
-          const std::string server_cert = case_index == 6 ?
-              std::string(TEST_SOURCE_DIR) + "/tests/ip-server.crt" : cert;
-          const std::string server_key = case_index == 6 ?
-              std::string(TEST_SOURCE_DIR) + "/tests/ip-server.key" : key;
-          SSL_CTX_use_certificate_file(context, server_cert.c_str(), SSL_FILETYPE_PEM);
-          SSL_CTX_use_PrivateKey_file(context, server_key.c_str(), SSL_FILETYPE_PEM);
-          SSL *connection = SSL_new(context);
-          SSL_set_fd(connection, accepted.value);
-          SSL_accept(connection);
-          SSL_free(connection);
-          SSL_CTX_free(context);
-        });
         Socket client;
         client.SetIoTimeout(1000);
         if (case_index >= moved_trusted_peer) {
@@ -1123,6 +1149,28 @@ int main(int argc, char **argv) {
                                         case_index == 2 ? ca + ".missing" :
                                         case_index == 3 ? cert : ca);
         }
+#ifdef TEST_WRAP_POLL
+        // Reuse the same verification policy for the trusted and wrong-host retries.
+        if (case_index == 0 || case_index == 1) {
+          CheckTlsSetupFailure(client, listener, TlsFault::Allocate);
+          CheckTlsSetupFailure(client, listener, TlsFault::Attach);
+        }
+#endif
+        std::thread peer([&] {
+          Fd accepted{accept(listener.value, nullptr, nullptr)};
+          SSL_CTX *context = SSL_CTX_new(TLS_server_method());
+          const std::string server_cert = case_index == 6 ?
+              std::string(TEST_SOURCE_DIR) + "/tests/ip-server.crt" : cert;
+          const std::string server_key = case_index == 6 ?
+              std::string(TEST_SOURCE_DIR) + "/tests/ip-server.key" : key;
+          SSL_CTX_use_certificate_file(context, server_cert.c_str(), SSL_FILETYPE_PEM);
+          SSL_CTX_use_PrivateKey_file(context, server_key.c_str(), SSL_FILETYPE_PEM);
+          SSL *connection = SSL_new(context);
+          SSL_set_fd(connection, accepted.value);
+          SSL_accept(connection);
+          SSL_free(connection);
+          SSL_CTX_free(context);
+        });
         const int connected = client.Connect("127.0.0.1", std::to_string(ntohs(address.sin_port)), true);
         peer.join();
         Check((connected == 0) == (case_index == 0 || case_index == 4 ||
