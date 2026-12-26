@@ -84,24 +84,75 @@ struct ConnectPoll {
 };
 thread_local ConnectPoll *connect_poll = nullptr;
 
-enum class TlsFault { None, Allocate, Attach };
-thread_local TlsFault tls_fault = TlsFault::None;
+enum class TlsFault { None, Allocate, Store, LoadCa, Host, Attach };
+
+struct TlsSetupProbe {
+  TlsFault fault;
+  int fd = -1;
+  int sessions_freed = 0;
+  int stores_freed = 0;
+  bool released_before_close = true;
+
+  bool fail(TlsFault step) {
+    if (fault != step) return false;
+    fault = TlsFault::None;
+    return true;
+  }
+
+  void observe_release() {
+    if (fcntl(fd, F_GETFD) == -1)
+      released_before_close = false;
+  }
+};
+thread_local TlsSetupProbe *tls_setup = nullptr;
 
 extern "C" SSL *__real_SSL_new(SSL_CTX *);
 extern "C" SSL *__wrap_SSL_new(SSL_CTX *context) {
-  if (tls_fault == TlsFault::Allocate) {
-    tls_fault = TlsFault::None;
-    return nullptr;
-  }
+  if (tls_setup && tls_setup->fail(TlsFault::Allocate)) return nullptr;
   return __real_SSL_new(context);
+}
+
+extern "C" void __real_SSL_free(SSL *);
+extern "C" void __wrap_SSL_free(SSL *session) {
+  if (tls_setup && session) {
+    ++tls_setup->sessions_freed;
+    tls_setup->observe_release();
+  }
+  __real_SSL_free(session);
+}
+
+extern "C" X509_STORE *__real_X509_STORE_new();
+extern "C" X509_STORE *__wrap_X509_STORE_new() {
+  if (tls_setup && tls_setup->fail(TlsFault::Store)) return nullptr;
+  return __real_X509_STORE_new();
+}
+
+// Count the caller's store reference. OpenSSL owns any extra reference
+// retained by the session after SSL_set1_verify_cert_store succeeds.
+extern "C" void __real_X509_STORE_free(X509_STORE *);
+extern "C" void __wrap_X509_STORE_free(X509_STORE *store) {
+  if (tls_setup && store) {
+    ++tls_setup->stores_freed;
+    tls_setup->observe_release();
+  }
+  __real_X509_STORE_free(store);
+}
+
+extern "C" int __real_X509_STORE_load_file(X509_STORE *, const char *);
+extern "C" int __wrap_X509_STORE_load_file(X509_STORE *store, const char *path) {
+  if (tls_setup && tls_setup->fail(TlsFault::LoadCa)) return 0;
+  return __real_X509_STORE_load_file(store, path);
+}
+
+extern "C" int __real_SSL_set1_host(SSL *, const char *);
+extern "C" int __wrap_SSL_set1_host(SSL *session, const char *host) {
+  if (tls_setup && tls_setup->fail(TlsFault::Host)) return 0;
+  return __real_SSL_set1_host(session, host);
 }
 
 extern "C" int __real_SSL_set_fd(SSL *, int);
 extern "C" int __wrap_SSL_set_fd(SSL *session, int fd) {
-  if (tls_fault == TlsFault::Attach) {
-    tls_fault = TlsFault::None;
-    return 0;
-  }
+  if (tls_setup && tls_setup->fail(TlsFault::Attach)) return 0;
   return __real_SSL_set_fd(session, fd);
 }
 
@@ -148,6 +199,7 @@ extern "C" int __real_poll(pollfd *, nfds_t, int);
 extern "C" int __real_getsockopt(int, int, int, void *, socklen_t *);
 extern "C" int __real_connect(int, const sockaddr *, socklen_t);
 extern "C" int __wrap_connect(int fd, const sockaddr *address, socklen_t length) {
+  if (tls_setup) tls_setup->fd = fd;
   const int result = __real_connect(fd, address, length);
   if (!connect_poll || (connect_poll->delay != LateReturn::InProgress &&
                         connect_poll->delay != LateReturn::Connected))
@@ -258,11 +310,19 @@ void CheckTlsSetupFailure(Socket &client, const Fd &listener, TlsFault fault) {
   const int expected_fds = Fds() - (client.isValid() ? 1 : 0);
   const auto service = std::to_string(ntohs(LoopbackAddress(listener).sin_port));
   ConnectPoll wait;
-  tls_fault = fault;
+  TlsSetupProbe probe{fault};
+  tls_setup = &probe;
   connect_poll = &wait;
   const int result = client.Connect("127.0.0.1", service, true);
   connect_poll = nullptr;
-  Check(std::exchange(tls_fault, TlsFault::None) == TlsFault::None);
+  tls_setup = nullptr;
+  Check(probe.fault == TlsFault::None && probe.fd >= 0);
+  const int expected_sessions = fault == TlsFault::Allocate ? 0 : 1;
+  const int expected_stores = fault == TlsFault::Store ? 0 : expected_sessions;
+  if (!probe.released_before_close || probe.sessions_freed != expected_sessions ||
+      probe.stores_freed != expected_stores)
+    throw std::runtime_error("TLS setup must release each acquired reference before close");
+  Check(fcntl(probe.fd, F_GETFD) == -1 && errno == EBADF);
   Check(result == -1 && !client.isValid() && wait.handshake_calls == 0);
   Check(Fds() == expected_fds);
 
@@ -1152,8 +1212,9 @@ int main(int argc, char **argv) {
 #ifdef TEST_WRAP_POLL
         // Reuse the same verification policy for the trusted and wrong-host retries.
         if (case_index == 0 || case_index == 1) {
-          CheckTlsSetupFailure(client, listener, TlsFault::Allocate);
-          CheckTlsSetupFailure(client, listener, TlsFault::Attach);
+          for (auto fault : {TlsFault::Allocate, TlsFault::Store, TlsFault::LoadCa,
+                             TlsFault::Host, TlsFault::Attach})
+            CheckTlsSetupFailure(client, listener, fault);
         }
 #endif
         std::thread peer([&] {

@@ -23,6 +23,11 @@ if(BUILD_TESTING)
     target_link_options(socket_tests PRIVATE
       "-Wl,--wrap=SSL_CTX_new"
       "-Wl,--wrap=SSL_new"
+      "-Wl,--wrap=SSL_free"
+      "-Wl,--wrap=X509_STORE_new"
+      "-Wl,--wrap=X509_STORE_free"
+      "-Wl,--wrap=X509_STORE_load_file"
+      "-Wl,--wrap=SSL_set1_host"
       "-Wl,--wrap=SSL_set_fd"
       "-Wl,--wrap=SSL_connect"
       "-Wl,--wrap=connect"
