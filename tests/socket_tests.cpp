@@ -84,7 +84,8 @@ struct ConnectPoll {
 };
 thread_local ConnectPoll *connect_poll = nullptr;
 
-enum class TlsFault { None, Allocate, Store, LoadCa, Host, Attach };
+enum class TlsFault { None, Allocate, Store, LoadCa, Host, Attach, ThrowAfterAttach };
+struct TlsSetupException {};
 
 struct TlsSetupProbe {
   TlsFault fault;
@@ -153,7 +154,11 @@ extern "C" int __wrap_SSL_set1_host(SSL *session, const char *host) {
 extern "C" int __real_SSL_set_fd(SSL *, int);
 extern "C" int __wrap_SSL_set_fd(SSL *session, int fd) {
   if (tls_setup && tls_setup->fail(TlsFault::Attach)) return 0;
-  return __real_SSL_set_fd(session, fd);
+  const int result = __real_SSL_set_fd(session, fd);
+  // Inject C++ unwinding after real attachment, before any handshake bytes.
+  if (result == 1 && tls_setup && tls_setup->fail(TlsFault::ThrowAfterAttach))
+    throw TlsSetupException{};
+  return result;
 }
 
 extern "C" int __real_SSL_connect(SSL *);
@@ -313,16 +318,24 @@ void CheckTlsSetupFailure(Socket &client, const Fd &listener, TlsFault fault) {
   TlsSetupProbe probe{fault};
   tls_setup = &probe;
   connect_poll = &wait;
-  const int result = client.Connect("127.0.0.1", service, true);
+  int result = -1;
+  bool threw = false;
+  try {
+    result = client.Connect("127.0.0.1", service, true);
+  } catch (const TlsSetupException &) {
+    threw = true;
+  }
   connect_poll = nullptr;
   tls_setup = nullptr;
+  Check(threw == (fault == TlsFault::ThrowAfterAttach));
   Check(probe.fault == TlsFault::None && probe.fd >= 0);
   const int expected_sessions = fault == TlsFault::Allocate ? 0 : 1;
   const int expected_stores = fault == TlsFault::Store ? 0 : expected_sessions;
   if (!probe.released_before_close || probe.sessions_freed != expected_sessions ||
       probe.stores_freed != expected_stores)
     throw std::runtime_error("TLS setup must release each acquired reference before close");
-  Check(fcntl(probe.fd, F_GETFD) == -1 && errno == EBADF);
+  if (fcntl(probe.fd, F_GETFD) != -1 || errno != EBADF)
+    throw std::runtime_error("TLS setup failure retained the attempted descriptor");
   Check(result == -1 && !client.isValid() && wait.handshake_calls == 0);
   Check(Fds() == expected_fds);
 
@@ -1213,7 +1226,7 @@ int main(int argc, char **argv) {
         // Reuse the same verification policy for the trusted and wrong-host retries.
         if (case_index == 0 || case_index == 1) {
           for (auto fault : {TlsFault::Allocate, TlsFault::Store, TlsFault::LoadCa,
-                             TlsFault::Host, TlsFault::Attach})
+                             TlsFault::Host, TlsFault::Attach, TlsFault::ThrowAfterAttach})
             CheckTlsSetupFailure(client, listener, fault);
         }
 #endif

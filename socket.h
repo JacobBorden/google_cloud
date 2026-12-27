@@ -129,44 +129,33 @@ public:
         }
         for (auto *p = addresses.get(); p != nullptr; p = p->ai_next)
         {
-            sockfd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-            if (sockfd == -1) continue;
+            PendingDescriptor attempt(socket(p->ai_family, p->ai_socktype, p->ai_protocol));
+            const int fd = attempt.get();
+            if (fd == -1) continue;
 
-            if (io_timeout_ms > 0)
-            {
-                if (!SetTimeoutOption(sockfd, SO_RCVTIMEO, io_timeout_ms) ||
-                    !SetTimeoutOption(sockfd, SO_SNDTIMEO, io_timeout_ms))
-                {
-                    close(sockfd);
-                    sockfd = -1;
-                    continue;
-                }
-            }
+            if (io_timeout_ms > 0 &&
+                (!SetTimeoutOption(fd, SO_RCVTIMEO, io_timeout_ms) ||
+                 !SetTimeoutOption(fd, SO_SNDTIMEO, io_timeout_ms)))
+                continue;
 
-            int success = ConnectTcp(sockfd, p->ai_addr, p->ai_addrlen, connect_timeout_ms);
-            if (success == 0)
+            const int result = ConnectTcp(fd, p->ai_addr, p->ai_addrlen, connect_timeout_ms);
+            if (result != 0)
             {
-                if (use_tls)
-                {
-                    auto session = StartTls(context);
-                    if (!session)
-                    {
-                        close(sockfd);
-                        sockfd = -1;
-                        continue;
-                    }
-                    ssl = session.release();
-                }
-                return 0;
+                // Release the failed attempt before a diagnostic can throw.
+                const int connect_error = errno;
+                attempt.reset();
+                if (result == -1)
+                    std::cerr << "Connect error: " << strerror(connect_error) << std::endl;
+                continue;
             }
-            // Release the failed attempt before a diagnostic can throw.
-            const int connect_error = errno;
-            close(sockfd);
-            sockfd = -1;
-            if (success == -1)
+            if (use_tls)
             {
-                std::cerr << "Connect error: " << strerror(connect_error) << std::endl;
+                auto session = StartTls(context, fd);
+                if (!session) continue;
+                ssl = session.release();
             }
+            sockfd = attempt.release();
+            return 0;
         }
         return -1;
     }
@@ -284,6 +273,27 @@ public:
     // The caller may free and reset this only after all Socket users have stopped.
     static SSL_CTX *ssl_ctx;
 private:
+    // An address attempt owns its descriptor until TCP and optional TLS succeed.
+    class PendingDescriptor
+    {
+    public:
+        explicit PendingDescriptor(int fd) noexcept : fd_(fd) {}
+        PendingDescriptor(const PendingDescriptor &) = delete;
+        PendingDescriptor &operator=(const PendingDescriptor &) = delete;
+        PendingDescriptor(PendingDescriptor &&) = delete;
+        PendingDescriptor &operator=(PendingDescriptor &&) = delete;
+        ~PendingDescriptor() { reset(); }
+
+        int get() const noexcept { return fd_; }
+        int release() noexcept { return std::exchange(fd_, -1); }
+        void reset() noexcept
+        {
+            if (fd_ != -1) close(release());
+        }
+    private:
+        int fd_;
+    };
+
     static SSL_CTX *ClientContext()
     {
         // A failed allocation or a caller reset must allow another attempt.
@@ -332,7 +342,7 @@ private:
     using TlsSession = std::unique_ptr<SSL, decltype(&SSL_free)>;
 
     // Keep the attempt local until setup and the handshake have both succeeded.
-    TlsSession StartTls(SSL_CTX *context) const
+    TlsSession StartTls(SSL_CTX *context, int fd) const
     {
         TlsSession session(SSL_new(context), SSL_free);
         if (!session) return session;
@@ -359,8 +369,8 @@ private:
                 return {nullptr, SSL_free};
             SSL_set_verify(session.get(), SSL_VERIFY_PEER, nullptr);
         }
-        if (SSL_set_fd(session.get(), sockfd) != 1 ||
-            ConnectTls(session.get(), sockfd, tls_handshake_timeout_ms) != 1)
+        if (SSL_set_fd(session.get(), fd) != 1 ||
+            ConnectTls(session.get(), fd, tls_handshake_timeout_ms) != 1)
             return {nullptr, SSL_free};
         return session;
     }

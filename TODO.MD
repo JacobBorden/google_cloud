@@ -47,7 +47,7 @@ The Linux loopback test forces a diagnostic exception after a refused connection
 
 ## TLS setup recovery
 
-Linux loopback tests force session allocation and descriptor attachment failures before the handshake. They check peer EOF without handshake bytes, descriptor cleanup and reuse of the same Socket with both matching and mismatched hostnames.
+Linux loopback tests force session, trust store, CA loading, hostname and descriptor attachment failures. A test wrapper also throws a C++ exception after successful descriptor attachment. Each path checks TLS cleanup before descriptor closure, peer EOF without handshake bytes and reuse of the same Socket with matching and mismatched hostnames.
 
 ## Shared TLS context
 
