@@ -2,6 +2,8 @@
 #define _HTTPREQUEST_
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -54,8 +56,16 @@ struct httprequest
             }
             request += header.first + ": " + header.second + "\r\n";
             has_connection |= IsHeader(header.first, "Connection");
-            has_content_length |= IsHeader(header.first, "Content-Length");
+            if (IsHeader(header.first, "Content-Length")) {
+                if (has_content_length || !MatchesBodySize(header.second)) {
+                    throw std::invalid_argument("Invalid or stale Content-Length");
+                }
+                has_content_length = true;
+            }
             has_transfer_encoding |= IsHeader(header.first, "Transfer-Encoding");
+        }
+        if (has_content_length && has_transfer_encoding) {
+            throw std::invalid_argument("Conflicting request framing");
         }
 
         if (!has_connection) {
@@ -71,6 +81,18 @@ struct httprequest
     }
     std::string body;
 private:
+    bool MatchesBodySize(std::string_view value) const {
+        // Lengths supplied by the constructor or callers may predate a body edit.
+        const auto first = value.find_first_not_of(" \t");
+        if (first == std::string_view::npos) {
+            return false;
+        }
+        value = value.substr(first, value.find_last_not_of(" \t") - first + 1);
+        std::size_t count = 0;
+        const auto end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, count);
+        return result.ec == std::errc{} && result.ptr == end && count == body.size();
+    }
     static bool IsHeader(const std::string& name, const std::string& expected) {
         return name.size() == expected.size() &&
                std::equal(name.begin(), name.end(), expected.begin(),
