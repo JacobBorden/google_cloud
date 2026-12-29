@@ -53,18 +53,9 @@ public:
     {
         if (this != &other)
         {
-            if (ssl != nullptr)
-            {
-                SSL_free(ssl);
-            }
-            if (sockfd != -1)
-            {
-                close(sockfd);
-            }
-            sockfd = other.sockfd;
-            other.sockfd = -1;
-            ssl = other.ssl;
-            other.ssl = nullptr;
+            ResetConnection();
+            sockfd = std::exchange(other.sockfd, -1);
+            ssl = std::exchange(other.ssl, nullptr);
             io_timeout_ms = other.io_timeout_ms;
             other.io_timeout_ms = 0;
             connect_timeout_ms = other.connect_timeout_ms;
@@ -76,17 +67,7 @@ public:
         }
         return *this;
     }
-    ~Socket()
-    {
-        if (ssl != nullptr)
-        {
-            SSL_free(ssl);
-        }
-        if (sockfd != -1)
-        {
-            close(sockfd);
-        }
-    }
+    ~Socket() { ResetConnection(); }
     bool isValid() const
     {
         return sockfd != -1;
@@ -112,8 +93,7 @@ public:
     }
     int Connect(const std::string &address, const std::string &service, bool use_tls)
     {
-        if (ssl != nullptr) { SSL_free(ssl); ssl = nullptr; }
-        if (sockfd != -1) { close(sockfd); sockfd = -1; }
+        ResetConnection();
         SSL_CTX *context = use_tls ? ClientContext() : nullptr;
         if (use_tls && context == nullptr) return -1;
         struct addrinfo hints{};
@@ -273,6 +253,13 @@ public:
     // The caller may free and reset this only after all Socket users have stopped.
     static SSL_CTX *ssl_ctx;
 private:
+    // Release the session while its descriptor is open. Keep reconnect settings.
+    void ResetConnection() noexcept
+    {
+        if (ssl != nullptr) SSL_free(std::exchange(ssl, nullptr));
+        if (sockfd != -1) close(std::exchange(sockfd, -1));
+    }
+
     // An address attempt owns its descriptor until TCP and optional TLS succeed.
     class PendingDescriptor
     {

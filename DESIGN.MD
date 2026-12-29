@@ -9,7 +9,7 @@ The project currently consists of a simple HTTP client implemented in C++:
 
 ## Class Responsibilities
 1. **`Socket`:**
-   - Resource management for the underlying file descriptor (`sockfd`) and OpenSSL connection (`ssl`).
+   - Destruction, move assignment and reconnect use the same cleanup routine. It frees the TLS session before closing its descriptor. Reconnect keeps the configured timeouts and verification settings. Move assignment takes the source settings and connection together. Self-move leaves the connection intact.
    - Resolution of hostnames to IP addresses using `getaddrinfo`.
    - Establishing connections with an explicit caller-selected TLS mode, rather than inferring TLS from a port string.
    - Callers may opt into TLS peer verification with an expected DNS hostname or IP address and either a PEM CA file or OpenSSL's default CA paths. The per-connection trust store and DNS or IP certificate identity are checked during the handshake; SNI is sent for DNS names. The legacy default remains unverified for API compatibility.

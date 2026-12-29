@@ -113,11 +113,24 @@ extern "C" SSL *__wrap_SSL_new(SSL_CTX *context) {
   return __real_SSL_new(context);
 }
 
+// Observe only the client thread. Moving a session can change which Socket
+// owns it, so inspect the descriptor attached to the actual session.
+struct TlsReleases {
+  int count = 0;
+  bool all_open = true;
+};
+thread_local TlsReleases *tls_releases = nullptr;
+
 extern "C" void __real_SSL_free(SSL *);
 extern "C" void __wrap_SSL_free(SSL *session) {
   if (tls_setup && session) {
     ++tls_setup->sessions_freed;
     tls_setup->observe_release();
+  }
+  if (tls_releases && session) {
+    ++tls_releases->count;
+    if (fcntl(SSL_get_fd(session), F_GETFD) == -1)
+      tls_releases->all_open = false;
   }
   __real_SSL_free(session);
 }
@@ -1369,12 +1382,19 @@ int main(int argc, char **argv) {
                          &timeout, sizeof(timeout)) == 0);
         Check(recv(resumed_fd.value, request, sizeof(request), 0) == 0);
       });
+#ifdef TEST_WRAP_POLL
+      TlsReleases releases;
+      tls_releases = &releases;
+#endif
       {
         Socket truncated;
         truncated.SetIoTimeout(1000);
         Check(truncated.Connect("127.0.0.1", service, true) == 0);
         CheckReceive(truncated.ReceiveWithStatus(), Status::Error);
       }
+#ifdef TEST_WRAP_POLL
+      const int after_destruction = releases.count;
+#endif
       Socket client;
       {
         Socket source;
@@ -1405,12 +1425,18 @@ int main(int argc, char **argv) {
         Check(!moved.isValid() && client.isValid());
         Check(Fds() == before_assignment - 1);
       }
+#ifdef TEST_WRAP_POLL
+      const int after_assignment = releases.count;
+#endif
       // Self-move must retain both the socket descriptor and its live TLS session.
       const int before_self_move = Fds();
       Socket &same = client;
       Socket &assigned = (client = std::move(same));
       Check(&assigned == &client);
       Check(client.isValid() && Fds() == before_self_move);
+#ifdef TEST_WRAP_POLL
+      const int after_self_move = releases.count;
+#endif
       Check(client.Send("next") == 4);
       Check(client.Receive(0, 4) == "done");
       auto rejects_flags = [](auto action) {
@@ -1428,6 +1454,9 @@ int main(int argc, char **argv) {
       // Disable the I/O timeout so an empty result cannot come from a read timeout.
       client.SetIoTimeout(0);
       Check(client.Connect("127.0.0.1", service, true) == 0);
+#ifdef TEST_WRAP_POLL
+      tls_releases = nullptr;
+#endif
       Check(client.Send("new?") == 4);
       Check(client.Receive(0, 3) == "yes");
       Check(client.Receive(MSG_PEEK, 4) == "!");
@@ -1465,6 +1494,11 @@ int main(int argc, char **argv) {
       // Reconnect the same live TLS client in plaintext mode.
       Check(client.Connect("127.0.0.1", service, false) == 0);
       peer.join();
+#ifdef TEST_WRAP_POLL
+      if (!releases.all_open || after_destruction != 1 || after_assignment != 2 ||
+          after_self_move != 2 || releases.count != 3)
+        throw std::runtime_error("expected one TLS release before close per retired connection");
+#endif
       Check(Fds() == count + 2);
       Fd plain_peer{accept(listener.value, nullptr, nullptr)};
       Check(plain_peer.value >= 0);

@@ -45,6 +45,10 @@ The Linux loopback test rejects each step of a timeout update and checks the ker
 
 The Linux loopback test forces a diagnostic exception after a refused connection. It checks that the resolver list and failed descriptor are released, then reconnects the same Socket and transfers a byte.
 
+## Live TLS cleanup
+
+The Linux loopback test counts client session releases during destruction, move assignment, self-move and reconnect. Each retired session must be freed once while its descriptor is open. Self-move must preserve the session.
+
 ## TLS setup recovery
 
 Linux loopback tests force session, trust store, CA loading, hostname and descriptor attachment failures. A test wrapper also throws a C++ exception after successful descriptor attachment. Each path checks TLS cleanup before descriptor closure, peer EOF without handshake bytes and reuse of the same Socket with matching and mismatched hostnames.
