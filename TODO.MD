@@ -49,6 +49,10 @@ The Linux loopback test forces a diagnostic exception after a refused connection
 
 The Linux loopback test counts client session releases during destruction, move assignment, self-move and reconnect. Each retired session must be freed once while its descriptor is open. Self-move must preserve the session.
 
+## TLS address fallback
+
+The Linux loopback test checks that a timed-out handshake releases its session before closing the descriptor and that the descriptor is closed before the next socket allocation. A hostname mismatch on the second address releases a second session. A successful retry keeps that session live for encrypted I/O.
+
 ## TLS setup recovery
 
 Linux loopback tests force session, trust store, CA loading, hostname and descriptor attachment failures. A test wrapper also throws a C++ exception after successful descriptor attachment. Each path checks TLS cleanup before descriptor closure, peer EOF without handshake bytes and reuse of the same Socket with matching and mismatched hostnames.

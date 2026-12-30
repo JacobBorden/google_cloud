@@ -118,6 +118,15 @@ extern "C" SSL *__wrap_SSL_new(SSL_CTX *context) {
 struct TlsReleases {
   int count = 0;
   bool all_open = true;
+  int last_fd = -1;
+  bool closed_before_fallback = false;
+
+  void check_fallback(int expected_releases) const {
+    if (!all_open || count != expected_releases)
+      throw std::runtime_error("each failed handshake must release one session before close");
+    if (!closed_before_fallback)
+      throw std::runtime_error("timed-out TLS descriptor still open at address fallback");
+  }
 };
 thread_local TlsReleases *tls_releases = nullptr;
 
@@ -129,7 +138,8 @@ extern "C" void __wrap_SSL_free(SSL *session) {
   }
   if (tls_releases && session) {
     ++tls_releases->count;
-    if (fcntl(SSL_get_fd(session), F_GETFD) == -1)
+    tls_releases->last_fd = SSL_get_fd(session);
+    if (fcntl(tls_releases->last_fd, F_GETFD) == -1)
       tls_releases->all_open = false;
   }
   __real_SSL_free(session);
@@ -449,6 +459,18 @@ void CheckSharedContext() {
 // Inject only the address list. Both TCP attempts still use real sockets and poll.
 thread_local addrinfo *loopback_addresses = nullptr;
 
+// Check before socket() can recycle the first attempt's descriptor number.
+extern "C" int __real_socket(int, int, int);
+extern "C" int __wrap_socket(int domain, int type, int protocol) {
+  if (loopback_addresses && tls_releases && tls_releases->count == 1) {
+    const int saved_errno = errno;
+    tls_releases->closed_before_fallback =
+        fcntl(tls_releases->last_fd, F_GETFD) == -1 && errno == EBADF;
+    errno = saved_errno;
+  }
+  return __real_socket(domain, type, protocol);
+}
+
 extern "C" int __real_getaddrinfo(const char *, const char *, const addrinfo *, addrinfo **);
 extern "C" void __real_freeaddrinfo(addrinfo *);
 
@@ -716,9 +738,12 @@ void CheckVerifiedFallback(Socket &client, const Fd &listener, SSL_CTX *context,
 
   client.SetTlsPeerVerification("wrong.example", ca);
   ConnectPoll wait{.timeout_limit_ms = handshake_ms, .events = POLLIN};
+  TlsReleases releases;
   loopback_addresses = addresses;
   connect_poll = &wait;
+  tls_releases = &releases;
   const int result = client.Connect("127.0.0.1", "0", true);
+  tls_releases = nullptr;
   connect_poll = nullptr;
   SSL_CTX_set_info_callback(Socket::ssl_ctx, previous);
   const bool released = std::exchange(loopback_addresses, nullptr) == nullptr;
@@ -726,6 +751,7 @@ void CheckVerifiedFallback(Socket &client, const Fd &listener, SSL_CTX *context,
   if (!wait.within_timeout_limit || wait.expired_waits != 1 || !peer_rejected ||
       verification != X509_V_ERR_HOSTNAME_MISMATCH)
     throw std::runtime_error("expected TLS timeout followed by hostname mismatch");
+  releases.check_fallback(2); // Timeout, then hostname mismatch.
   Check(result == -1 && !client.isValid() && released);
 }
 
@@ -1147,8 +1173,10 @@ int main(int argc, char **argv) {
       addrinfo addresses[2]{LoopbackAddrInfo(address), LoopbackAddrInfo(tls_address)};
       addresses[0].ai_next = &addresses[1];
       ConnectPoll wait{.timeout_limit_ms = handshake_ms, .events = POLLIN};
+      TlsReleases releases;
       loopback_addresses = addresses;
       connect_poll = &wait;
+      tls_releases = &releases;
       const auto fallback_start = std::chrono::steady_clock::now();
 #endif
       Check(moved.Connect("127.0.0.1", std::to_string(ntohs(tls_address.sin_port)), true) == 0);
@@ -1156,8 +1184,10 @@ int main(int argc, char **argv) {
       tls_peer.join();
       Check(moved.isValid());
 #ifdef TEST_WRAP_POLL
+      tls_releases = nullptr;
       connect_poll = nullptr;
       Check(std::exchange(loopback_addresses, nullptr) == nullptr);
+      releases.check_fallback(1); // The second session is still live.
       if (!wait.within_timeout_limit || wait.expired_waits != 1 ||
           std::chrono::steady_clock::now() - fallback_start <
               std::chrono::milliseconds(handshake_ms - 5))

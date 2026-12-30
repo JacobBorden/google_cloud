@@ -52,6 +52,7 @@ if(BUILD_TESTING)
       "-Wl,--wrap=SSL_set1_host"
       "-Wl,--wrap=SSL_set_fd"
       "-Wl,--wrap=SSL_connect"
+      "-Wl,--wrap=socket"
       "-Wl,--wrap=connect"
       "-Wl,--wrap=poll"
       "-Wl,--wrap=getaddrinfo"
