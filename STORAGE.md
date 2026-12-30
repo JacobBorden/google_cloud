@@ -23,7 +23,9 @@ CTest exercises the full helper as `gcs_request_pipe` using synthetic inputs.
 | `GetMetadata(bucket, object, token)` | `stat BUCKET OBJECT` | JSON containing generation, size and CRC32C |
 | `GetMedia(bucket, object, token)` | `get BUCKET OBJECT` | Current object bytes |
 | `GetMedia(bucket, object, token, generation)` | `get BUCKET OBJECT GENERATION` | Object bytes only if the live generation still matches |
+| `GetMediaIfNotGeneration(bucket, object, token, generation)` | `get-if-changed BUCKET OBJECT GENERATION` | Object bytes only if the live generation differs (HTTP 304 if unchanged) |
 | `PutMedia(bucket, object, token, generation, data)` | `put BUCKET OBJECT GENERATION` | Conditional media POST returning generation, size and CRC32C |
+| `DeleteObject(bucket, object, token, generation)` | `delete BUCKET OBJECT GENERATION` | Conditional DELETE removing only the exact positive live generation |
 
 Give the raw UTF-8 object name once. The helper encodes the name as a single path
 component or query value, including any slash or literal percent sign. The supported
@@ -33,18 +35,22 @@ naming and namespace rules. Keep identifiers on the command line free of private
 
 Generations are canonical nonnegative decimal strings through 9223372036854775807.
 A write with `0` creates only if there is no live object. A positive generation
-allows a read or replacement only while that generation is live. Every write requires
-an explicit generation. For a read-modify-write, request metadata first, use its
-generation for both the read and the replacement, and restart from metadata on
-HTTP 412. If a response is lost, verify the live contents and generation before
-retrying. An existing object alone cannot establish success.
+allows a read, replacement, or deletion only while that generation is live.
+`get-if-changed` accepts only a positive generation and avoids transferring an
+unchanged object body when Cloud Storage responds with HTTP 304 Not Modified.
+Every write and delete requires an explicit generation precondition. For a
+read-modify-write, request metadata first, use its generation for both the read
+and the replacement, and restart from metadata on HTTP 412. If a response is lost,
+verify the live contents and generation before retrying. An existing object alone
+cannot establish success.
 
 For a snapshot, publish immutable pieces with create-only requests and verify
 their contents before conditionally replacing the single manifest. Readers should
 verify the referenced data against the committed manifest before importing it.
 Keep write access narrow. Reads require `storage.objects.get`, creates require
-`storage.objects.create`, and replacements also require `storage.objects.delete`.
-Scope replacement permission to mutable objects. There is no delete operation here.
+`storage.objects.create`, and replacements or deletions also require
+`storage.objects.delete`. Scope replacement and delete permission to mutable objects
+or dedicated cleanup identities.
 
 ## Private pipe protocol
 
