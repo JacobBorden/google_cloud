@@ -85,6 +85,14 @@ inline std::string Generation(std::string_view value) {
     throw std::invalid_argument("Expected a canonical nonnegative generation");
 }
 
+inline std::string PositiveGeneration(std::string_view value) {
+    auto checked = Generation(value);
+    if (checked == "0") {
+        throw std::invalid_argument("Expected a live generation");
+    }
+    return checked;
+}
+
 inline std::string Get(std::string_view bucket, std::string_view object,
                        std::string_view token, const std::string &query) {
     httprequest request;
@@ -105,9 +113,18 @@ inline std::string GetMedia(std::string_view bucket, std::string_view object,
                             std::optional<std::string_view> generation = std::nullopt) {
     std::string query = "alt=media";
     if (generation) {
-        if (*generation == "0") throw std::invalid_argument("Expected a live generation");
-        query += "&ifGenerationMatch=" + detail::Generation(*generation);
+        query += "&ifGenerationMatch=" + detail::PositiveGeneration(*generation);
     }
+    return detail::Get(bucket, object, token, query);
+}
+
+// Returns HTTP 304 Not Modified when the live generation still matches known_generation.
+inline std::string GetMediaIfNotGeneration(std::string_view bucket,
+                                           std::string_view object,
+                                           std::string_view token,
+                                           std::string_view known_generation) {
+    std::string query = "alt=media&ifGenerationNotMatch=" +
+                        detail::PositiveGeneration(known_generation);
     return detail::Get(bucket, object, token, query);
 }
 
@@ -128,5 +145,16 @@ inline std::string PutMedia(std::string_view bucket, std::string_view object,
         "/o?uploadType=media&name=" + detail::Object(object) +
         "&ifGenerationMatch=" + detail::Generation(generation) +
         "&" + detail::MetadataFields);
+}
+
+// Deletes only the exact positive live generation so unguarded deletes are impossible.
+inline std::string DeleteObject(std::string_view bucket, std::string_view object,
+                                std::string_view token, std::string_view generation) {
+    httprequest request;
+    request.method = "DELETE";
+    request.AddHeader("Authorization", detail::Bearer(token));
+    return request.ToString(Host, "/storage/v1/b/" + detail::Bucket(bucket) +
+        "/o/" + detail::Object(object) +
+        "?ifGenerationMatch=" + detail::PositiveGeneration(generation));
 }
 } // namespace gcs

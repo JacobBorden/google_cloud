@@ -62,6 +62,34 @@ class RequestTests(unittest.TestCase):
                                  b"\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
                                  str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
 
+    def test_conditional_read_if_changed(self):
+        for generation in ("1", "456", "9223372036854775807"):
+            with self.subTest(generation=generation):
+                self.assertEqual(
+                    self.wire(("get-if-changed", BUCKET, OBJECT, generation)),
+                    b"GET /storage/v1/b/sample-bucket/o/" + NAME +
+                    b"?alt=media&ifGenerationNotMatch=" + generation.encode() +
+                    b" HTTP/1.1\r\nHost: storage.googleapis.com\r\n"
+                    b"Authorization: Bearer " + TOKEN + b"\r\nConnection: close\r\n\r\n",
+                )
+        self.reject(("get-if-changed", BUCKET, OBJECT))
+        self.reject(("get-if-changed", BUCKET, OBJECT, "0"))
+        self.reject(("get-if-changed", BUCKET, OBJECT, "456"), TOKEN + b"\nextra")
+
+    def test_conditional_delete(self):
+        for generation in ("1", "456", "9223372036854775807"):
+            with self.subTest(generation=generation):
+                self.assertEqual(
+                    self.wire(("delete", BUCKET, OBJECT, generation)),
+                    b"DELETE /storage/v1/b/sample-bucket/o/" + NAME +
+                    b"?ifGenerationMatch=" + generation.encode() +
+                    b" HTTP/1.1\r\nHost: storage.googleapis.com\r\n"
+                    b"Authorization: Bearer " + TOKEN + b"\r\nConnection: close\r\n\r\n",
+                )
+        self.reject(("delete", BUCKET, OBJECT))
+        self.reject(("delete", BUCKET, OBJECT, "0"))
+        self.reject(("delete", BUCKET, OBJECT, "456"), TOKEN + b"\nextra")
+
     def test_invalid_generations(self):
         self.reject(PUT)
         for generation in ("", "+1", "-1", "-0", "01", " 1", "1 ", "1.2", "0&x=1",
@@ -69,6 +97,8 @@ class RequestTests(unittest.TestCase):
             with self.subTest(generation=generation):
                 self.reject((*PUT, generation))
                 self.reject((*GET, generation))
+                self.reject(("get-if-changed", BUCKET, OBJECT, generation))
+                self.reject(("delete", BUCKET, OBJECT, generation))
 
     def test_bad_arguments(self):
         self.reject(("delete", BUCKET, OBJECT))

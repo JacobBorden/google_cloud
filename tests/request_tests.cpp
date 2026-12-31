@@ -47,6 +47,20 @@ int main() {
         MustReject([] { gcs::GetMedia("my-bucket", "a", "bad\ntoken"); });
         MustReject([] { gcs::PutMedia("my-bucket", "a", "test", "-0", ""); });
         MustReject([] { gcs::GetMedia("my-bucket", std::string("a\0b", 3), "test"); });
+        MustReject([] { gcs::GetMediaIfNotGeneration("my-bucket", "a", "test", "0"); });
+        MustReject([] { gcs::GetMediaIfNotGeneration("my-bucket", "a", "test", "-1"); });
+        MustReject([] { gcs::GetMediaIfNotGeneration("my-bucket", "a", "test", "01"); });
+        MustReject([] { gcs::DeleteObject("my-bucket", "a", "test", "0"); });
+        MustReject([] { gcs::DeleteObject("my-bucket", "a", "test", "+5"); });
+        MustReject([] { gcs::DeleteObject("my-bucket", "a", "bad\ntoken", "5"); });
+        const auto conditional = gcs::GetMediaIfNotGeneration("my-bucket", "a/b", "test", "42");
+        if (!conditional.starts_with("GET /storage/v1/b/my-bucket/o/a%2Fb?alt=media&ifGenerationNotMatch=42 HTTP/1.1\r\n")) {
+            throw std::runtime_error("Unexpected conditional read wire format");
+        }
+        const auto removed = gcs::DeleteObject("my-bucket", "a/b", "test", "42");
+        if (!removed.starts_with("DELETE /storage/v1/b/my-bucket/o/a%2Fb?ifGenerationMatch=42 HTTP/1.1\r\n")) {
+            throw std::runtime_error("Unexpected conditional delete wire format");
+        }
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
