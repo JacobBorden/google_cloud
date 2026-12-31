@@ -21,8 +21,8 @@ The project currently consists of a simple HTTP client implemented in C++:
    - [Cloud Storage requests](STORAGE.md) use this serializer for bounded media uploads with a required generation match, metadata reads and optional generation checks on downloads. The calling application owns verified HTTPS transport.
 
 ## Future Design Goals
-1. **Separation of Concerns:**
-   - Extract the SSL logic from the base `Socket` class. Consider creating an interface (e.g., `ISocket`) with `TCPSocket` and `TLSSocket` implementations.
+1. ~~**Separation of Concerns:**~~
+   - ~~Extract the SSL logic from the base `Socket` class. Consider creating an interface (e.g., `ISocket`) with `TCPSocket` and `TLSSocket` implementations.~~
    - Decouple the HTTP protocol logic (request formatting, response parsing) from the main application flow. Create an `HttpClient` class.
 
 2. **Robust HTTP Handling:**
