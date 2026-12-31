@@ -39,6 +39,8 @@
 
 ## I/O timeout recovery
 
+Before TCP connection, the Linux loopback test forces receive and send timeout setup failures separately. It checks that the failed descriptor closes before the next allocation, only the second listener receives a connection, and the new socket retains both timeouts and receives data.
+
 The Linux loopback test rejects each step of a timeout update and checks the kernel options, receive status and reuse of the connection. It also covers a failed send timeout rollback followed by a successful retry.
 
 ## TCP failure cleanup

@@ -205,6 +205,9 @@ struct TimeoutFault {
   bool fail_rollback = false;
   int calls = 0;
   int fd = -1;
+  int fail_option = 0;
+  int failed_fd = -1;
+  bool closed_before_fallback = false;
 };
 thread_local TimeoutFault *timeout_fault = nullptr;
 
@@ -215,7 +218,10 @@ extern "C" int __wrap_setsockopt(int fd, int level, int option, const void *valu
       (option == SO_RCVTIMEO || option == SO_SNDTIMEO)) {
     auto &fault = *timeout_fault;
     fault.fd = fd;
-    if (++fault.calls == fault.fail_on || (fault.fail_rollback && fault.calls == 3)) {
+    ++fault.calls;
+    if (fault.calls == fault.fail_on || (fault.fail_rollback && fault.calls == 3) ||
+        (option == fault.fail_option && fault.failed_fd == -1)) {
+      fault.failed_fd = fd;
       errno = EINVAL;
       return -1;
     }
@@ -460,14 +466,19 @@ void CheckSharedContext() {
 thread_local addrinfo *loopback_addresses = nullptr;
 
 // Check before socket() can recycle the first attempt's descriptor number.
+bool DescriptorClosed(int fd) {
+  const int saved_errno = errno;
+  const bool closed = fd >= 0 && fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+  errno = saved_errno;
+  return closed;
+}
+
 extern "C" int __real_socket(int, int, int);
 extern "C" int __wrap_socket(int domain, int type, int protocol) {
-  if (loopback_addresses && tls_releases && tls_releases->count == 1) {
-    const int saved_errno = errno;
-    tls_releases->closed_before_fallback =
-        fcntl(tls_releases->last_fd, F_GETFD) == -1 && errno == EBADF;
-    errno = saved_errno;
-  }
+  if (loopback_addresses && tls_releases && tls_releases->count == 1)
+    tls_releases->closed_before_fallback = DescriptorClosed(tls_releases->last_fd);
+  if (loopback_addresses && timeout_fault && timeout_fault->failed_fd >= 0)
+    timeout_fault->closed_before_fallback = DescriptorClosed(timeout_fault->failed_fd);
   return __real_socket(domain, type, protocol);
 }
 
@@ -488,6 +499,43 @@ extern "C" void __wrap_freeaddrinfo(addrinfo *addresses) {
     return;
   }
   __real_freeaddrinfo(addresses);
+}
+
+void CheckTimeoutSetupFallback(int option_to_fail) {
+  Fd first{socket(AF_INET, SOCK_STREAM, 0)};
+  Fd second{socket(AF_INET, SOCK_STREAM, 0)};
+  ListenOnLoopback(first, 1);
+  ListenOnLoopback(second, 1);
+  sockaddr_in endpoints[]{LoopbackAddress(first), LoopbackAddress(second)};
+  addrinfo addresses[]{LoopbackAddrInfo(endpoints[0]), LoopbackAddrInfo(endpoints[1])};
+  addresses[0].ai_next = &addresses[1];
+
+  Socket client;
+  client.SetIoTimeout(1000);
+  TimeoutFault fault{.fail_on = 0, .fail_option = option_to_fail};
+  loopback_addresses = addresses;
+  timeout_fault = &fault;
+  const int result = client.Connect("127.0.0.1", "0", false);
+  timeout_fault = nullptr;
+  const bool released = std::exchange(loopback_addresses, nullptr) == nullptr;
+  if (!fault.closed_before_fallback)
+    throw std::runtime_error("timeout setup failure must close the descriptor before fallback");
+  Check(result == 0 && client.isValid() && released);
+
+  // Only the second listener should see a connection, even if the first fd was reused.
+  pollfd pending[]{{first.value, POLLIN, 0}, {second.value, POLLIN, 0}};
+  if (poll(pending, 2, 1000) != 1 || !(pending[1].revents & POLLIN))
+    throw std::runtime_error("only the fully configured address should receive a connection");
+  for (int option : {SO_RCVTIMEO, SO_SNDTIMEO}) {
+    timeval value{};
+    socklen_t length = sizeof(value);
+    Check(getsockopt(fault.fd, SOL_SOCKET, option, &value, &length) == 0);
+    if (value.tv_sec != 1 || value.tv_usec != 0)
+      throw std::runtime_error("fallback must retain both configured I/O timeouts");
+  }
+  Fd peer{accept(second.value, nullptr, nullptr)};
+  Check(peer.value >= 0 && send(peer.value, "x", 1, 0) == 1);
+  CheckReceive(client.ReceiveWithStatus(), Status::Data, "x");
 }
 
 void CheckConnectFallback(const Fd &first_endpoint, int timeout_ms, int first_error) {
@@ -913,6 +961,8 @@ int main(int argc, char **argv) {
     } else if (group == "loopback") {
       int count = Fds();
 #ifdef TEST_WRAP_POLL
+      CheckTimeoutSetupFallback(SO_RCVTIMEO);
+      CheckTimeoutSetupFallback(SO_SNDTIMEO);
       CheckTimeoutUpdateFailure(2);
       CheckTimeoutUpdateFailure(1);
       CheckTimeoutUpdateFailure(2, true);
