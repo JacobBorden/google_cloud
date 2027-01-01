@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cerrno>
 #include <csignal>
+#include <cstdarg>
 #include <cstdlib>
 #include <dirent.h>
 #include <limits>
@@ -184,11 +185,41 @@ extern "C" int __wrap_SSL_set_fd(SSL *session, int fd) {
   return result;
 }
 
+struct TlsRestoreProbe {
+  bool fail_restore;
+  int connected_fd = -1;
+  bool injected = false;
+};
+thread_local TlsRestoreProbe *tls_restore = nullptr;
+
+// Only fail the return to blocking mode after a real successful SSL_connect.
+// The getters used by Socket and the descriptor checks take no third argument.
+extern "C" int __real_fcntl(int, int, ...);
+extern "C" int __wrap_fcntl(int fd, int command, ...) {
+  if (command == F_GETFL || command == F_GETFD)
+    return __real_fcntl(fd, command);
+  if (command != F_SETFL)
+    throw std::runtime_error("unexpected fcntl command in socket test");
+  va_list args;
+  va_start(args, command);
+  const int flags = va_arg(args, int);
+  va_end(args);
+  if (tls_restore && tls_restore->fail_restore && tls_restore->connected_fd == fd &&
+      !(flags & O_NONBLOCK)) {
+    tls_restore->injected = true;
+    errno = EIO;
+    return -1;
+  }
+  return __real_fcntl(fd, command, flags);
+}
+
 extern "C" int __real_SSL_connect(SSL *);
 extern "C" int __wrap_SSL_connect(SSL *connection) {
   if (connect_poll != nullptr)
     ++connect_poll->handshake_calls;
   const int result = __real_SSL_connect(connection);
+  if (result == 1 && tls_restore)
+    tls_restore->connected_fd = SSL_get_fd(connection);
   if (result == 1 && connect_poll && connect_poll->delay == LateReturn::TlsHandshake) {
     // Delay only the successful return, after the real handshake completed.
     const int saved_errno = errno;
@@ -756,6 +787,38 @@ void CheckConnectTimeout() {
   Check(Fds() == count);
 }
 
+void CheckTlsRestoreFailure(Socket &client, const Fd &listener, SSL_CTX *context) {
+  bool accepted_tls = false;
+  std::jthread peer([&] {
+    pollfd pending{listener.value, POLLIN, 0};
+    if (poll(&pending, 1, 3000) != 1) return;
+    Fd accepted{accept(listener.value, nullptr, nullptr)};
+    std::unique_ptr<SSL, decltype(&SSL_free)> session(SSL_new(context), SSL_free);
+    // The client closes immediately on failure. Avoid post-handshake ticket writes.
+    accepted_tls = accepted.value >= 0 && session &&
+                   SSL_set_num_tickets(session.get(), 0) == 1 &&
+                   SSL_set_fd(session.get(), accepted.value) == 1 &&
+                   SSL_accept(session.get()) == 1;
+  });
+
+  const auto port = std::to_string(ntohs(LoopbackAddress(listener).sin_port));
+  TlsRestoreProbe restore{true};
+  TlsReleases releases;
+  tls_restore = &restore;
+  tls_releases = &releases;
+  const int result = client.Connect("127.0.0.1", port, true);
+  tls_releases = nullptr;
+  tls_restore = nullptr;
+  peer.join();
+  if (!accepted_tls || !restore.injected)
+    throw std::runtime_error("expected blocking-mode restore failure after TLS handshake");
+  if (result != -1 || client.isValid())
+    throw std::runtime_error("TLS accepted a socket after blocking-mode restore failed");
+  if (releases.count != 1 || !releases.all_open || releases.last_fd != restore.connected_fd ||
+      !DescriptorClosed(restore.connected_fd))
+    throw std::runtime_error("TLS restore failure must release the session before close");
+}
+
 // A timeout must not turn off peer verification for the next address.
 void CheckVerifiedFallback(Socket &client, const Fd &listener, SSL_CTX *context,
                            const std::string &ca, int handshake_ms) {
@@ -1207,6 +1270,8 @@ int main(int argc, char **argv) {
       Check(Fds() == before_fallback - 1);
       // Retry on the same Socket with the identity in the peer certificate.
       moved.SetTlsPeerVerification("localhost", ca);
+      CheckTlsRestoreFailure(moved, tls_listener, context.get());
+      Check(Fds() == before_fallback - 1);
 #endif
       std::thread tls_peer([&] {
         Fd accepted{accept(tls_listener.value, nullptr, nullptr)};
@@ -1227,6 +1292,8 @@ int main(int argc, char **argv) {
       loopback_addresses = addresses;
       connect_poll = &wait;
       tls_releases = &releases;
+      TlsRestoreProbe retry{false};
+      tls_restore = &retry;
       const auto fallback_start = std::chrono::steady_clock::now();
 #endif
       Check(moved.Connect("127.0.0.1", std::to_string(ntohs(tls_address.sin_port)), true) == 0);
@@ -1236,7 +1303,11 @@ int main(int argc, char **argv) {
 #ifdef TEST_WRAP_POLL
       tls_releases = nullptr;
       connect_poll = nullptr;
+      tls_restore = nullptr;
       Check(std::exchange(loopback_addresses, nullptr) == nullptr);
+      const int flags = fcntl(retry.connected_fd, F_GETFL);
+      if (flags == -1 || (flags & O_NONBLOCK))
+        throw std::runtime_error("TLS retry must restore blocking mode");
       releases.check_fallback(1); // The second session is still live.
       if (!wait.within_timeout_limit || wait.expired_waits != 1 ||
           std::chrono::steady_clock::now() - fallback_start <

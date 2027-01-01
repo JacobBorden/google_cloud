@@ -53,6 +53,8 @@ The Linux loopback test counts client session releases during destruction, move 
 
 ## TLS address fallback
 
+The Linux loopback test forces blocking-mode restoration to fail after a successful TLS handshake. It checks that the client rejects the connection, frees the session once before closing its descriptor and reconnects in blocking mode for encrypted I/O.
+
 The Linux loopback test checks that a timed-out handshake releases its session before closing the descriptor and that the descriptor is closed before the next socket allocation. A hostname mismatch on the second address releases a second session. A successful retry keeps that session live for encrypted I/O.
 
 ## TLS setup recovery
