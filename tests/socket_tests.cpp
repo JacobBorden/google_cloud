@@ -213,6 +213,10 @@ extern "C" int __wrap_fcntl(int fd, int command, ...) {
   return __real_fcntl(fd, command, flags);
 }
 
+// With _FILE_OFFSET_BITS=64 glibc redirects fcntl to fcntl64. The flag
+// commands above have identical arguments and no file offsets on either ABI.
+extern "C" int __wrap_fcntl64(int, int, ...) __attribute__((alias("__wrap_fcntl")));
+
 extern "C" int __real_SSL_connect(SSL *);
 extern "C" int __wrap_SSL_connect(SSL *connection) {
   if (connect_poll != nullptr)
