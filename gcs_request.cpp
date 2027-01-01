@@ -43,10 +43,14 @@ std::string ReadBody(std::size_t limit) {
 int main(int argc, char **argv) {
     const bool stat = argc == 4 && std::string_view(argv[1]) == "stat";
     const bool get = (argc == 4 || argc == 5) && std::string_view(argv[1]) == "get";
+    const bool get_if_changed = argc == 5 && std::string_view(argv[1]) == "get-if-changed";
     const bool put = argc == 5 && std::string_view(argv[1]) == "put";
-    if ((!stat && !get && !put) || !IsPipe(STDIN_FILENO) || !IsPipe(STDOUT_FILENO)) {
+    const bool del = argc == 5 && std::string_view(argv[1]) == "delete";
+    if ((!stat && !get && !get_if_changed && !put && !del) ||
+        !IsPipe(STDIN_FILENO) || !IsPipe(STDOUT_FILENO)) {
         std::fputs("Use private pipes with gcs-request stat BUCKET OBJECT, "
-                   "get BUCKET OBJECT [GENERATION] or put BUCKET OBJECT GENERATION\n",
+                   "get BUCKET OBJECT [GENERATION], get-if-changed BUCKET OBJECT GENERATION, "
+                   "put BUCKET OBJECT GENERATION or delete BUCKET OBJECT GENERATION\n",
                    stderr);
         return 2;
     }
@@ -56,8 +60,12 @@ int main(int argc, char **argv) {
         std::string wire;
         if (put) {
             wire = gcs::PutMedia(argv[2], argv[3], token, argv[4], std::move(data));
+        } else if (del) {
+            wire = gcs::DeleteObject(argv[2], argv[3], token, argv[4]);
         } else if (stat) {
             wire = gcs::GetMetadata(argv[2], argv[3], token);
+        } else if (get_if_changed) {
+            wire = gcs::GetMediaIfNotGeneration(argv[2], argv[3], token, argv[4]);
         } else if (argc == 5) {
             wire = gcs::GetMedia(argv[2], argv[3], token, argv[4]);
         } else {
