@@ -192,7 +192,14 @@ struct TlsRestoreProbe {
 };
 thread_local TlsRestoreProbe *tls_restore = nullptr;
 
-// Only fail the return to blocking mode after a real successful SSL_connect.
+struct TcpRestoreProbe {
+  int failed_fd = -1;
+  int retry_fd = -1;
+  bool closed_before_fallback = false;
+};
+thread_local TcpRestoreProbe *tcp_restore = nullptr;
+
+// Each probe targets the return to blocking mode in its own test.
 // The getters used by Socket and the descriptor checks take no third argument.
 extern "C" int __real_fcntl(int, int, ...);
 extern "C" int __wrap_fcntl(int fd, int command, ...) {
@@ -204,6 +211,17 @@ extern "C" int __wrap_fcntl(int fd, int command, ...) {
   va_start(args, command);
   const int flags = va_arg(args, int);
   va_end(args);
+  if (tcp_restore && !(flags & O_NONBLOCK)) {
+    if (tcp_restore->failed_fd < 0) {
+      sockaddr_in peer{};
+      socklen_t length = sizeof(peer);
+      Check(getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &length) == 0);
+      tcp_restore->failed_fd = fd;
+      errno = EIO;
+      return -1;
+    }
+    tcp_restore->retry_fd = fd;
+  }
   if (tls_restore && tls_restore->fail_restore && tls_restore->connected_fd == fd &&
       !(flags & O_NONBLOCK)) {
     tls_restore->injected = true;
@@ -510,6 +528,8 @@ bool DescriptorClosed(int fd) {
 
 extern "C" int __real_socket(int, int, int);
 extern "C" int __wrap_socket(int domain, int type, int protocol) {
+  if (loopback_addresses && tcp_restore && tcp_restore->failed_fd >= 0)
+    tcp_restore->closed_before_fallback = DescriptorClosed(tcp_restore->failed_fd);
   if (loopback_addresses && tls_releases && tls_releases->count == 1)
     tls_releases->closed_before_fallback = DescriptorClosed(tls_releases->last_fd);
   if (loopback_addresses && timeout_fault && timeout_fault->failed_fd >= 0)
@@ -571,6 +591,44 @@ void CheckTimeoutSetupFallback(int option_to_fail) {
   Fd peer{accept(second.value, nullptr, nullptr)};
   Check(peer.value >= 0 && send(peer.value, "x", 1, 0) == 1);
   CheckReceive(client.ReceiveWithStatus(), Status::Data, "x");
+}
+
+void CheckTcpRestoreFallback() {
+  Fd first{socket(AF_INET, SOCK_STREAM, 0)};
+  Fd second{socket(AF_INET, SOCK_STREAM, 0)};
+  ListenOnLoopback(first, 1);
+  ListenOnLoopback(second, 1);
+  sockaddr_in endpoints[]{LoopbackAddress(first), LoopbackAddress(second)};
+  addrinfo addresses[]{LoopbackAddrInfo(endpoints[0]), LoopbackAddrInfo(endpoints[1])};
+  addresses[0].ai_next = &addresses[1];
+
+  Socket client;
+  client.SetConnectTimeout(2000);
+  TcpRestoreProbe restore;
+  loopback_addresses = addresses;
+  tcp_restore = &restore;
+  const int result = client.Connect("127.0.0.1", "0", false);
+  tcp_restore = nullptr;
+  const bool released = std::exchange(loopback_addresses, nullptr) == nullptr;
+  if (!restore.closed_before_fallback)
+    throw std::runtime_error("TCP restore failure must close the descriptor before fallback");
+  Check(result == 0 && client.isValid() && released);
+  const int flags = fcntl(restore.retry_fd, F_GETFL);
+  if (flags == -1 || (flags & O_NONBLOCK))
+    throw std::runtime_error("TCP fallback must restore blocking mode");
+
+  // Both connections reached the kernel. Only the second can carry client data.
+  const auto readable = [](int fd) {
+    pollfd pending{fd, POLLIN, 0};
+    return poll(&pending, 1, 1000) == 1 && (pending.revents & POLLIN);
+  };
+  Check(readable(first.value) && readable(second.value));
+  Fd abandoned{accept(first.value, nullptr, nullptr)};
+  Fd peer{accept(second.value, nullptr, nullptr)};
+  char byte = 0;
+  Check(readable(abandoned.value) && recv(abandoned.value, &byte, 1, 0) == 0);
+  Check(client.Send("x") == 1 && readable(peer.value));
+  Check(recv(peer.value, &byte, 1, 0) == 1 && byte == 'x');
 }
 
 void CheckConnectFallback(const Fd &first_endpoint, int timeout_ms, int first_error) {
@@ -1149,6 +1207,7 @@ int main(int argc, char **argv) {
       CheckTlsHandshakeWait(true);
     } else if (group == "connect_timeout") {
       CheckPollTimeoutRounding();
+      CheckTcpRestoreFallback();
       CheckConnectTimeout();
       CheckLateTcpCompletion(LateReturn::Poll);
       CheckLateTcpCompletion(LateReturn::InProgress);

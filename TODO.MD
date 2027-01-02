@@ -45,6 +45,8 @@ The Linux loopback test rejects each step of a timeout update and checks the ker
 
 ## TCP failure cleanup
 
+The Linux loopback test forces blocking-mode restoration to fail after a timed TCP connection succeeds. It checks that the first descriptor closes before the next allocation, the first peer sees EOF and the second connection transfers data in blocking mode.
+
 The Linux loopback test forces a diagnostic exception after a refused connection. It checks that the resolver list and failed descriptor are released, then reconnects the same Socket and transfers a byte.
 
 ## Live TLS cleanup
